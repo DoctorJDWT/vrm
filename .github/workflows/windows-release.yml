@@ -1,0 +1,66 @@
+name: Windows release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publisher:
+        description: Sign a tagged release on the publisher runner
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: ${{ !inputs.publisher || github.ref_type == 'tag' }}
+    runs-on: ${{ inputs.publisher && 'vrm-signing' || 'windows-2025' }}
+    environment: ${{ inputs.publisher && 'publisher' || 'test-build' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install uv==0.11.16
+      - name: Build, test and sign
+        shell: powershell
+        env:
+          CERTIFICATE_THUMBPRINT: ${{ vars.VRM_CERTIFICATE_THUMBPRINT }}
+        run: |
+          if ('${{ inputs.publisher }}' -eq 'true') {
+            ./release/Build-Release.ps1 -BuildPython (Get-Command python).Source -CertificateThumbprint $env:CERTIFICATE_THUMBPRINT
+          } else {
+            ./release/Build-Release.ps1 -BuildPython (Get-Command python).Source -TestSigning
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vrm-windows-x64
+          path: bin/releases/*
+          if-no-files-found: error
+
+  installed-lifecycle:
+    needs: package
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vrm-windows-x64
+          path: release-input
+      - name: Install, repair a damaged file, and uninstall on a fresh runner
+        shell: powershell
+        run: |
+          $reports = @(Get-ChildItem release-input -Filter '*-build-results.json' -Recurse)
+          if ($reports.Count -ne 1) { throw 'Expected one installer build.' }
+          ./release/Test-InstalledRelease.ps1 -ReleaseDirectory $reports[0].DirectoryName
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installed-lifecycle-results
+          path: |
+            release-input/**/installed-results.json
+            release-input/**/*.log

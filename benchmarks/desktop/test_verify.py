@@ -1,0 +1,106 @@
+"""Exercise the delivery verifier without connecting monitors or moving the pointer."""
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import verify
+import center_selection
+
+
+class CenterFloor(unittest.TestCase):
+    def test_replay_scores_unrounded_qpc_rate_at_floor(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "six-projector.log").write_text(
+                "Center frame trace: qpc_hz=10000\nCenter frame: 0,1,1,0,single,0\n"
+                "Center frame: 30000,2,1,0,single,0\nCenter submit: 10000,1\n")
+            (folder / "six-verification.log").write_text(
+                "Round 1:\nCenter source QPC: 0,30000\n"
+                "Center desktop window: 0,10001,150,0,0,0,0\n"
+                "Center desktop window: 10001,20001,150,0,0,0,0\n")
+            with redirect_stdout(StringIO()) as result:
+                center_selection.report(folder, 150)
+            self.assertIn("1 of 2 clean windows below 150 FPS", result.getvalue())
+
+    def test_coalesced_updates_still_allow_an_observed_lower_bound(self):
+        self.assertEqual(verify.score_center_floor([(151.8, 1, 150, 2, 0, 0)], True, 150), "met")
+
+    def test_below_floor_without_observer_loss(self):
+        self.assertEqual(verify.score_center_floor([(149, 1, 149, 0, 0, 0)], True, 150), "below")
+
+    def test_below_floor_with_observer_loss_is_inconclusive(self):
+        self.assertEqual(verify.score_center_floor([(149, 1, 149, 1, 0, 0)], True, 150), "inconclusive")
+
+    def test_missing_or_invalid_coverage_is_inconclusive(self):
+        for rows, complete in (([], True), ([(152, 0, 152, 0, 0, 1)], True), ([(152, 0, 152, 0, 0, 0)], False)):
+            with self.subTest(rows=rows, complete=complete):
+                self.assertEqual(verify.score_center_floor(rows, complete, 150), "inconclusive")
+
+
+class FivePaneVerification(unittest.TestCase):
+    def run_measurement(self, invalid=0, source_only=False, projector_intervals=60, last_side_skips=0):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as mocks:
+            log = Path(directory) / "projector.log"
+            log.write_text("")
+            real_popen = subprocess.Popen
+            calls = []
+
+            def child(argv, **kwargs):
+                calls.append(argv)
+                self.assertNotEqual(kwargs["stdout"], subprocess.PIPE)
+                if "--observe-output" in argv:
+                    self.assertEqual(argv[3:], ["--observe-output", "12", "100", "101",
+                                                "13", "200", "201", "14", "300", "301",
+                                                "15", "400", "401", "16", "500", "501"])
+                    log.write_text(("Motion verification: 165.0 unique IDs/s, 0 skipped IDs, longest gap "
+                                    "6.1 ms, 0 readback misses\n") * projector_intervals)
+                    lines = [f"{role} observation: {hz} unique IDs/s, {last_side_skips if role == 'Side 4' else 0} skipped IDs, 165 valid samples, "
+                             f"0 accumulated updates, 0 readback misses, {invalid} invalid samples, longest gap 7.0 ms."
+                             for role, hz in (("Output",165),("Side 1",60),("Side 2",60),
+                                              ("Side 3",60),("Side 4",60))]
+                    text, repeat = "\n".join(lines) + "\n", 60
+                else:
+                    hz = 165 if argv[1] == "12" else 60
+                    text, repeat = " " * 100 + f" {hz} source presents/s\n", 85
+                # Generate enough output to fill a Windows pipe on each child.
+                return real_popen([sys.executable, "-c", "import sys;sys.stdout.write(sys.argv[1]*int(sys.argv[2]))",
+                                   text, str(repeat)], **kwargs)
+
+            for obj, name, value in (
+                (verify.subprocess, "Popen", child), (verify, "show_benchmark", lambda *_: None),
+                (verify.time, "sleep", lambda *_: None), (verify.win32api, "GetCursorPos", lambda: (0,0)),
+                (verify.win32api, "SetCursorPos", lambda *_: None),
+                (verify.win32gui, "GetForegroundWindow", lambda: 0),
+                (verify.win32api, "EnumDisplayMonitors", lambda: [(1,None,None)]),
+                (verify.win32api, "GetMonitorInfo", lambda _: {"Device":"DISPLAY12","Monitor":(0,0,1920,1080)}),
+                (verify.win32api, "EnumDisplaySettings", lambda display,_: SimpleNamespace(DisplayFrequency=165 if display in ("DISPLAY12","DISPLAY3") else 60)),
+            ):
+                mocks.enter_context(patch.object(obj, name, value))
+            passed = verify.measure(log, 60, "DISPLAY12", "DISPLAY3", ["DISPLAY13","DISPLAY14","DISPLAY15","DISPLAY16"],
+                                    False, None, pane_points=["100","101","200","201","300","301","400","401","500","501"],
+                                    source_only=source_only)
+            self.assertEqual(len(calls), 5 if source_only else 6)
+            return passed
+
+    def test_single_sampler_and_full_child_logs(self):
+        self.assertTrue(self.run_measurement())
+
+    def test_observer_disabled_control(self):
+        self.assertTrue(self.run_measurement(source_only=True))
+
+    def test_skipped_frames_on_fifth_monitor_fail_the_round(self):
+        self.assertFalse(self.run_measurement(last_side_skips=1))
+
+    def test_partial_projector_log_is_inconclusive(self):
+        with self.assertRaisesRegex(RuntimeError, "Insufficient reporting intervals"):
+            self.run_measurement(projector_intervals=32)
+
+    def test_occlusion_is_inconclusive(self):
+        with self.assertRaisesRegex(RuntimeError, "incomplete coverage"):
+            self.run_measurement(invalid=1)

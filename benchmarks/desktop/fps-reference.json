@@ -1,0 +1,145 @@
+{
+  "workstation": "Odyssey G7 / RTX 5090, 2026-11-29",
+  "setup": {
+    "protocol": "g7-fps-v1",
+    "windows": "10.0.26300",
+    "python": "3.12.10",
+    "gpu_driver": "NVIDIA GeForce RTX 5090, 616.64",
+    "layout_sha256": "f67c7bc4c1b184452040f4d3440316f8aa184d2f3e8f5ee4a0912ce25c70f1a3",
+    "settings_sha256": {
+      "background.png": "9bfae1862a61df4aca9cadc0e8604846531c584a2aae0fd066cbb1c4ec4c88c9",
+      "live-wallpaper.json": "fd77f3ff30eeb727701a94046894534bb8a103fa2db90b8f134ed505a6966e55",
+      "performance-settings.json": null,
+      "center-fps-goal.json": null,
+      "fps-follow-active.json": null,
+      "hand-gestures.json": "b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b",
+      "camera-visibility.json": "4f3db496d69b0b943c9a01f726de7de2209f4a5cfc3c91d724475a81da760c43",
+      "workspace-theme.json": null
+    }
+  },
+  "projector_dll_sha256": "6afbba4806abd3728739ced28699b11a86e04c9e73319df83a0a0b40db584408",
+  "producer_dll_sha256": "28b4ac8c67826b4ed46bc2735bc24b188cb822f48bbd3d2c462d2f21a2873202",
+  "six": [
+    {
+      "number": 1,
+      "foreground": "Left",
+      "scores": [
+        {"role": "Left", "min_fps": 59.6, "median_fps": 59.9, "max_fps": 60.7, "skipped_ids": 3372, "longest_gap_ms": 28.23},
+        {"role": "Right", "min_fps": 59.6, "median_fps": 60.0, "max_fps": 60.8, "skipped_ids": 3369, "longest_gap_ms": 23.08},
+        {"role": "Monitor 4", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.8, "skipped_ids": 3370, "longest_gap_ms": 29.26},
+        {"role": "Monitor 5", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.7, "skipped_ids": 3369, "longest_gap_ms": 27.15},
+        {"role": "Monitor 6", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.8, "skipped_ids": 3367, "longest_gap_ms": 31.29},
+        {"role": "Center", "min_fps": 154.0, "median_fps": 157.2, "max_fps": 162.6, "skipped_ids": 234, "longest_gap_ms": 17.93}
+      ],
+      "result": "measured",
+      "strict": "inconclusive",
+      "floor": "met"
+    },
+    {
+      "number": 2,
+      "foreground": "Left",
+      "scores": [
+        {"role": "Left", "min_fps": 59.0, "median_fps": 59.9, "max_fps": 60.7, "skipped_ids": 3373, "longest_gap_ms": 30.19},
+        {"role": "Right", "min_fps": 59.6, "median_fps": 59.9, "max_fps": 60.7, "skipped_ids": 3370, "longest_gap_ms": 30.19},
+        {"role": "Monitor 4", "min_fps": 59.5, "median_fps": 59.9, "max_fps": 60.7, "skipped_ids": 3371, "longest_gap_ms": 24.86},
+        {"role": "Monitor 5", "min_fps": 59.5, "median_fps": 59.9, "max_fps": 60.7, "skipped_ids": 3369, "longest_gap_ms": 23.84},
+        {"role": "Monitor 6", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.7, "skipped_ids": 3373, "longest_gap_ms": 21.62},
+        {"role": "Center", "min_fps": 155.1, "median_fps": 159.8, "max_fps": 162.9, "skipped_ids": 173, "longest_gap_ms": 16.67}
+      ],
+      "result": "measured",
+      "strict": "inconclusive",
+      "floor": "met"
+    },
+    {
+      "number": 3,
+      "foreground": "Left",
+      "scores": [
+        {"role": "Left", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.9, "skipped_ids": 3372, "longest_gap_ms": 28.0},
+        {"role": "Right", "min_fps": 59.5, "median_fps": 60.0, "max_fps": 60.7, "skipped_ids": 3368, "longest_gap_ms": 24.28},
+        {"role": "Monitor 4", "min_fps": 59.5, "median_fps": 59.9, "max_fps": 61.0, "skipped_ids": 3370, "longest_gap_ms": 29.73},
+        {"role": "Monitor 5", "min_fps": 59.6, "median_fps": 60.0, "max_fps": 60.8, "skipped_ids": 3370, "longest_gap_ms": 25.48},
+        {"role": "Monitor 6", "min_fps": 59.6, "median_fps": 60.0, "max_fps": 60.7, "skipped_ids": 3370, "longest_gap_ms": 24.53},
+        {"role": "Center", "min_fps": 155.0, "median_fps": 161.0, "max_fps": 164.9, "skipped_ids": 127, "longest_gap_ms": 18.17}
+      ],
+      "result": "measured",
+      "strict": "inconclusive",
+      "floor": "met"
+    }
+  ],
+  "monitor": [
+    {
+      "number": 1,
+      "foreground": "Center",
+      "scores": [
+        {"role": "Left", "min_fps": 111.1, "median_fps": 121.3, "max_fps": 135.7, "skipped_ids": 2077, "longest_gap_ms": 68.73},
+        {"role": "Right", "min_fps": 107.1, "median_fps": 122.2, "max_fps": 137.7, "skipped_ids": 1993, "longest_gap_ms": 68.73},
+        {"role": "Monitor 4", "min_fps": 105.1, "median_fps": 121.7, "max_fps": 133.7, "skipped_ids": 1991, "longest_gap_ms": 68.73},
+        {"role": "Monitor 5", "min_fps": 102.2, "median_fps": 118.7, "max_fps": 130.7, "skipped_ids": 1966, "longest_gap_ms": 68.73},
+        {"role": "Center", "min_fps": 108.1, "median_fps": 127.5, "max_fps": 143.7, "skipped_ids": 2174, "longest_gap_ms": 68.73}
+      ],
+      "result": "inconclusive"
+    },
+    {
+      "number": 2,
+      "foreground": "Center",
+      "scores": [
+        {"role": "Left", "min_fps": 121.7, "median_fps": 134.0, "max_fps": 144.7, "skipped_ids": 1467, "longest_gap_ms": 35.58},
+        {"role": "Right", "min_fps": 119.5, "median_fps": 130.9, "max_fps": 144.7, "skipped_ids": 1486, "longest_gap_ms": 43.14},
+        {"role": "Monitor 4", "min_fps": 114.5, "median_fps": 129.7, "max_fps": 144.7, "skipped_ids": 1513, "longest_gap_ms": 38.03},
+        {"role": "Monitor 5", "min_fps": 111.5, "median_fps": 126.5, "max_fps": 139.7, "skipped_ids": 1527, "longest_gap_ms": 38.73},
+        {"role": "Center", "min_fps": 122.8, "median_fps": 142.1, "max_fps": 154.7, "skipped_ids": 1351, "longest_gap_ms": 29.52}
+      ],
+      "result": "inconclusive"
+    },
+    {
+      "number": 3,
+      "foreground": "Left",
+      "scores": [
+        {"role": "Left", "min_fps": 99.7, "median_fps": 137.6, "max_fps": 147.3, "skipped_ids": 1790, "longest_gap_ms": 27.69},
+        {"role": "Right", "min_fps": 93.7, "median_fps": 120.9, "max_fps": 133.9, "skipped_ids": 2296, "longest_gap_ms": 33.36},
+        {"role": "Monitor 4", "min_fps": 93.5, "median_fps": 118.0, "max_fps": 130.4, "skipped_ids": 2360, "longest_gap_ms": 37.87},
+        {"role": "Monitor 5", "min_fps": 95.8, "median_fps": 117.1, "max_fps": 129.0, "skipped_ids": 2428, "longest_gap_ms": 37.7},
+        {"role": "Center", "min_fps": 116.4, "median_fps": 126.8, "max_fps": 136.0, "skipped_ids": 1630, "longest_gap_ms": 39.6}
+      ],
+      "result": "inconclusive"
+    }
+  ],
+  "window": [
+    {
+      "number": 1,
+      "foreground": "Center",
+      "result": "below target",
+      "scores": [
+        {"role": "Center", "min_fps": 163, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 3, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 12.9314},
+        {"role": "Left", "min_fps": 163, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 10, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 12.9314},
+        {"role": "Right", "min_fps": 162, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 31, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 12.9314},
+        {"role": "Monitor 4", "min_fps": 162, "median_fps": 164.0, "max_fps": 166, "skipped_ids": 48, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 13.2111},
+        {"role": "Monitor 5", "min_fps": 162, "median_fps": 164.0, "max_fps": 166, "skipped_ids": 53, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 13.2111}
+      ]
+    },
+    {
+      "number": 2,
+      "foreground": "Center",
+      "result": "below target",
+      "scores": [
+        {"role": "Center", "min_fps": 164, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 1, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 14.6195},
+        {"role": "Left", "min_fps": 164, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 3, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 14.6195},
+        {"role": "Right", "min_fps": 163, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 16, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 14.6195},
+        {"role": "Monitor 4", "min_fps": 163, "median_fps": 164.0, "max_fps": 165, "skipped_ids": 39, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 14.6195},
+        {"role": "Monitor 5", "min_fps": 163, "median_fps": 164.0, "max_fps": 165, "skipped_ids": 43, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 14.6195}
+      ]
+    },
+    {
+      "number": 3,
+      "foreground": "Left",
+      "result": "below target",
+      "scores": [
+        {"role": "Center", "min_fps": 164, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 1, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 11.5438},
+        {"role": "Left", "min_fps": 164, "median_fps": 165.0, "max_fps": 166, "skipped_ids": 1, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 11.5438},
+        {"role": "Right", "min_fps": 163, "median_fps": 165.0, "max_fps": 165, "skipped_ids": 29, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 11.5438},
+        {"role": "Monitor 4", "min_fps": 163, "median_fps": 164.0, "max_fps": 165, "skipped_ids": 45, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 11.5438},
+        {"role": "Monitor 5", "min_fps": 163, "median_fps": 164.0, "max_fps": 165, "skipped_ids": 49, "invalid_samples": 0, "readback_misses": 0, "longest_gap_ms": 11.5438}
+      ]
+    }
+  ]
+}

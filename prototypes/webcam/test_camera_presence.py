@@ -1,0 +1,104 @@
+import unittest
+import uuid
+from unittest.mock import Mock, call, patch
+
+import cv2
+import numpy as np
+
+from camera_presence import AWAY, PRESENT, UNKNOWN, CameraPresence
+from layout_preview import LayoutPreview
+from preview import HeadTracker
+
+
+class CameraPresenceTests(unittest.TestCase):
+    def setUp(self):
+        self.camera = CameraPresence()
+
+    def send_frames(self, face_seen, start, end):
+        for tick in range(start, end + 1):
+            self.camera.update(face_seen, tick / 10)
+        return self.camera.at(end / 10)
+
+    def test_hides_only_after_sustained_absence_and_reveals_after_stable_return(self):
+        self.assertEqual(self.send_frames(True, 0, 5), PRESENT)
+        self.assertEqual(self.send_frames(False, 6, 34), PRESENT)
+        self.assertEqual(self.send_frames(True, 35, 36), PRESENT)
+        self.assertEqual(self.send_frames(False, 37, 67), AWAY)
+        self.assertEqual(self.send_frames(True, 68, 71), AWAY)
+        self.assertEqual(self.send_frames(False, 72, 73), AWAY)
+        self.assertEqual(self.send_frames(True, 74, 79), PRESENT)
+
+    def test_camera_failure_and_stall_do_not_count_as_absence(self):
+        self.assertEqual(self.send_frames(False, 0, 28), UNKNOWN)
+        self.camera.update(None, 2.9)
+        self.assertEqual(self.send_frames(False, 30, 58), UNKNOWN)
+        self.assertEqual(self.camera.at(6.4), UNKNOWN)
+        self.assertEqual(self.send_frames(False, 65, 94), UNKNOWN)
+        self.assertEqual(self.send_frames(False, 95, 95), AWAY)
+        self.assertEqual(self.camera.at(10.1), UNKNOWN)
+
+    def test_presence_can_change_without_overwriting_the_layout_draft(self):
+        channel = "Local\\VRMTest-" + uuid.uuid4().hex
+        host, tracker = LayoutPreview(channel), LayoutPreview(channel)
+        try:
+            self.assertEqual(host.presence(), UNKNOWN)
+            host.write({"panes": {"Center": {}}})
+            tracker.publish_eye((0, 0, .83))
+            tracker.publish_presence(AWAY)
+            self.assertEqual(host.presence(), AWAY)
+            self.assertEqual(tracker.read(), (1, {"panes": {"Center": {}}}))
+            self.assertEqual(host.eye(), (0, 0, .83))
+        finally:
+            tracker.close()
+            host.close()
+
+
+class CameraReconnectTests(unittest.TestCase):
+    def make_tracker(self, devices):
+        capture = self.enterContext(patch("preview.CameraCapture", side_effect=devices))
+        detector = self.enterContext(patch("preview.cv2.FaceDetectorYN.create"))
+        detector.return_value.detect.return_value = None, None
+        self.enterContext(patch("preview.threading.Thread.start"))
+        return HeadTracker(2, "unused", False, Mock()), capture
+
+    def test_sustained_failure_reopens_configured_camera_and_resumes_hand_frames(self):
+        original, unavailable, restored = Mock(), Mock(), Mock()
+        original.read.side_effect = [(False, None), cv2.error("disconnected")] + [(False, None)] * 3
+        unavailable.opened = False
+        tracker, capture = self.make_tracker([original, unavailable, restored])
+        tracker.stop.wait = Mock(return_value=False)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        def warm_up():
+            if restored.read.call_count == 1:
+                return False, None
+            tracker.stop.set()
+            return True, frame
+        restored.read.side_effect = warm_up
+        tracker.track()
+        self.assertEqual(capture.call_args_list, [call(2, tracker.stop)] * 3)
+        for camera in (original, unavailable, restored):
+            camera.release.assert_called_once()
+        tracker.hands.clear_frame.assert_called_once()
+        tracker.hands.offer.assert_called_once_with(frame)
+        self.assertEqual(tracker.frames, 1)
+        self.assertEqual(tracker.latest[1], "Looking for a face")
+
+    def test_disconnected_camera_uses_capped_interruptible_backoff(self):
+        original = Mock()
+        original.read.return_value = False, None
+        unavailable = [Mock() for _ in range(6)]
+        for camera in unavailable:
+            camera.opened = False
+        tracker, capture = self.make_tracker([original, *unavailable])
+        delays = []
+        def wait(delay):
+            delays.append(delay)
+            return len(delays) == 11
+        tracker.stop.wait = wait
+        tracker.track()
+        self.assertEqual(delays, [.1] * 4 + [.25, .5, 1., 2., 4., 4., 4.])
+        self.assertEqual(capture.call_count, 7)
+        for camera in (original, *unavailable):
+            camera.release.assert_called_once()
+        self.assertEqual(tracker.frames, 0)
+        tracker.hands.offer.assert_not_called()

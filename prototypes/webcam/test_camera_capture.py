@@ -1,0 +1,113 @@
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import win32api
+import win32con
+import win32event
+
+from camera_capture import CameraCapture
+
+
+def stalled_open(connection, index):
+    with connection:
+        connection.recv()
+        time.sleep(120)
+
+
+def stalled_read(connection, index):
+    with connection:
+        connection.recv()
+        connection.send(True)
+        connection.recv()
+        time.sleep(120)
+
+
+def working_camera(connection, index):
+    with connection:
+        connection.recv()
+        connection.send(True)
+        connection.recv()
+        connection.send(np.full((480, 640, 3), index, np.uint8))
+
+
+def abandoned_host(marker):
+    with patch("camera_capture.camera_worker", stalled_read):
+        capture = CameraCapture(3, threading.Event())
+        pending = marker.with_suffix(".tmp")
+        pending.write_text(str(capture.process.pid))
+        pending.replace(marker)
+        capture.READ_TIMEOUT = 120
+        capture.read()
+
+
+class CameraProcessTests(unittest.TestCase):
+    def test_open_timeout_and_shutdown_during_blocked_read(self):
+        stop = threading.Event()
+        with patch("camera_capture.camera_worker", stalled_open), patch.object(CameraCapture, "OPEN_TIMEOUT", .2):
+            with self.assertRaises(TimeoutError):
+                CameraCapture(3, stop)
+        with patch("camera_capture.camera_worker", stalled_read):
+            camera = CameraCapture(3, stop)
+        timer = threading.Timer(.1, stop.set)
+        timer.start()
+        try:
+            with self.assertRaises(InterruptedError):
+                camera.read()
+        finally:
+            timer.join()
+            camera.release()
+
+    def test_blocked_read_is_reaped_and_another_camera_can_deliver_a_frame(self):
+        with patch("camera_capture.camera_worker", stalled_read):
+            original = CameraCapture(3, threading.Event())
+        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, original.process.pid)
+        try:
+            original.READ_TIMEOUT = .2
+            with self.assertRaises(TimeoutError):
+                original.read()
+        finally:
+            original.release()
+        try:
+            self.assertEqual(win32event.WaitForSingleObject(handle, 2000), win32event.WAIT_OBJECT_0)
+        finally:
+            handle.Close()
+        with patch("camera_capture.camera_worker", working_camera):
+            restored = CameraCapture(3, threading.Event())
+        try:
+            ok, frame = restored.read()
+            self.assertTrue(ok)
+            self.assertEqual(frame.shape, (480, 640, 3))
+            self.assertTrue((frame == 3).all())
+        finally:
+            restored.release()
+
+    def test_killing_preview_host_reaps_the_blocked_camera_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder, "camera-pid")
+            host = subprocess.Popen([sys.executable, "-B", "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); from test_camera_capture import abandoned_host, Path; "
+                "abandoned_host(Path(sys.argv[2]))", str(Path(__file__).resolve().parent), str(marker)],
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                deadline = time.monotonic() + 15
+                while not marker.exists() and time.monotonic() < deadline and host.poll() is None:
+                    time.sleep(.05)
+                self.assertTrue(marker.is_file(), "Host failed to start the camera process")
+                owner = win32api.OpenProcess(win32con.SYNCHRONIZE, False, int(marker.read_text()))
+                try:
+                    host.kill()
+                    host.wait(timeout=5)
+                    self.assertEqual(win32event.WaitForSingleObject(owner, 3000), win32event.WAIT_OBJECT_0)
+                finally:
+                    owner.Close()
+            finally:
+                if host.poll() is None:
+                    host.kill()
+                    host.wait(timeout=5)

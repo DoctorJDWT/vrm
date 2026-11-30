@@ -1,0 +1,90 @@
+"""Bound the lifetime of blocking DirectShow calls to a disposable Windows process."""
+import multiprocessing
+import time
+import uuid
+
+import cv2
+import win32job
+
+
+def camera_worker(connection, index):
+    # Only touch the device after the parent has assigned us to its job.
+    with connection:
+        try:
+            connection.recv()
+            camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            try:
+                opened = camera.isOpened()
+                if opened:
+                    camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    for prop, value in ((cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480),
+                                        (cv2.CAP_PROP_FPS, 30)):
+                        camera.set(prop, value)
+                connection.send(opened)
+                while opened and connection.recv():
+                    try:
+                        ok, frame = camera.read()
+                    except (OSError, cv2.error):
+                        ok, frame = False, None
+                    connection.send(frame if ok else None)
+            finally:
+                camera.release()
+        except (EOFError, BrokenPipeError):
+            pass
+
+
+class CameraCapture:
+    """One outstanding frame per request. The owner can die even if DirectShow never returns."""
+    OPEN_TIMEOUT = 8.
+    READ_TIMEOUT = 2.
+
+    def __init__(self, index, stop):
+        ctx = multiprocessing.get_context("spawn")
+        self.stop = stop
+        self.job = win32job.CreateJobObject(None, "Local\\VRMCamera-" + uuid.uuid4().hex)
+        limits = win32job.QueryInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(self.job, win32job.JobObjectExtendedLimitInformation, limits)
+        self.connection, child = ctx.Pipe()
+        self.process = ctx.Process(target=camera_worker, args=(child, index), daemon=True)
+        try:
+            self.process.start()
+            child.close()
+            win32job.AssignProcessToJobObject(self.job, self.process.sentinel)
+            self.connection.send(True)
+            self.opened = self._receive(self.OPEN_TIMEOUT)
+        except BaseException:
+            self.release()
+            raise
+        finally:
+            child.close()
+
+    def _receive(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self.stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Camera driver stopped responding")
+            if self.connection.poll(min(.05, remaining)):
+                try:
+                    return self.connection.recv()
+                except EOFError:
+                    raise OSError("Camera process exited") from None
+        raise InterruptedError("Camera closing")
+
+    def read(self):
+        self.connection.send(True)
+        frame = self._receive(self.READ_TIMEOUT)
+        return frame is not None, frame
+
+    def release(self):
+        self.connection.close()
+        if self.process.pid is not None:
+            self.process.join(.2)
+        self.job.Close()
+        if self.process.pid is not None and self.process.is_alive():
+            # Also covers an error assigning a new process to the job.
+            self.process.kill()
+            self.process.join(1.)
+        if not self.process.is_alive():
+            self.process.close()

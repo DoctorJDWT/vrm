@@ -1,0 +1,5 @@
+bin/
+obj/
+benchmarks/rust/target/
+.zig-cache/
+__pycache__/
