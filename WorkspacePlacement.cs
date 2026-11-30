@@ -92,10 +92,8 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
             ShowWindowAsync(window, 9);
         if (SetWindowPos(window, 0, left, top,
             width, height, MoveWithoutActivation))
-        {
             moved.TryAdd(window, (owner, placement));
-            if (maximized) ShowWindowAsync(window, 3);
-        }
+        if (maximized) ShowWindowAsync(window, 3);
     }
 
     private bool TryGetAppWindow(nint window, out uint owner, out string title, out int ex)
@@ -124,6 +122,20 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
         return (owner, title);
     }
 
+    internal static void RestoreMovedWindow(nint window, uint owner, WindowPlacement saved, IReadOnlyList<PaneLayout> panes)
+    {
+        if (GetWindowThreadProcessId(window, out uint currentOwner) == 0 || currentOwner != owner ||
+            !panes.Any(pane => pane.Screen.DeviceName == Screen.FromHandle(window).DeviceName))
+            return;
+        saved.Flags |= 4; // WPF_ASYNCWINDOWPLACEMENT
+        bool maximized = IsZoomed(window);
+        if (maximized) ShowWindowAsync(window, 9);
+        if (SetWindowPlacement(window, ref saved)) return;
+        int error = Marshal.GetLastWin32Error();
+        if (maximized) ShowWindowAsync(window, 3);
+        Console.Error.WriteLine($"Could not restore placement of window 0x{window:X} (PID {owner}, Windows error {error}).");
+    }
+
     public void Dispose()
     {
         if (disposed) return;
@@ -135,15 +147,7 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
         if (showHook != 0) UnhookWinEvent(showHook);
         if (locationHook != 0) UnhookWinEvent(locationHook);
         foreach (var (window, (owner, placement)) in moved)
-        {
-            if (GetWindowThreadProcessId(window, out uint currentOwner) == 0 || currentOwner != owner ||
-                !panes.Any(pane => pane.Screen.DeviceName == Screen.FromHandle(window).DeviceName))
-                continue;
-            var restore = placement;
-            restore.Flags |= 4; // WPF_ASYNCWINDOWPLACEMENT
-            if (IsZoomed(window)) ShowWindowAsync(window, 9);
-            SetWindowPlacement(window, ref restore);
-        }
+            RestoreMovedWindow(window, owner, placement, panes);
         moved.Clear();
     }
 
@@ -201,7 +205,7 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
     private static extern uint GetWindowThreadProcessId(nint window, out uint process);
     [DllImport("user32.dll")]
     internal static extern bool GetWindowPlacement(nint window, ref WindowPlacement placement);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     internal static extern bool SetWindowPlacement(nint window, ref WindowPlacement placement);
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);

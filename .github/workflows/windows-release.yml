@@ -45,6 +45,10 @@ jobs:
   installed-lifecycle:
     needs: package
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [package, adapters]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -56,11 +60,11 @@ jobs:
         run: |
           $reports = @(Get-ChildItem release-input -Filter '*-build-results.json' -Recurse)
           if ($reports.Count -ne 1) { throw 'Expected one installer build.' }
-          ./release/Test-InstalledRelease.ps1 -ReleaseDirectory $reports[0].DirectoryName
+          ./release/Test-InstalledRelease.ps1 -ReleaseDirectory $reports[0].DirectoryName -ExerciseAdapters:('${{ matrix.scenario }}' -eq 'adapters')
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: installed-lifecycle-results
+          name: installed-lifecycle-results-${{ matrix.scenario }}
           path: |
             release-input/**/installed-results.json
             release-input/**/*.log

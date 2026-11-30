@@ -51,7 +51,7 @@ internal static class PointerChecks
         Console.WriteLine("Projected hit mapping, perspective seam, manual placement and native mouse dispatch passed.");
     }
 
-    private static void SetPane(float[] pose, int pane, float left, float right, float topDepth, float bottomDepth)
+    internal static void SetPane(float[] pose, int pane, float left, float right, float topDepth, float bottomDepth)
     {
         for (int vertex = 0; vertex < 4; vertex++)
         {

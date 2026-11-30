@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ReleaseDirectory)
+param([Parameter(Mandatory)][string]$ReleaseDirectory, [switch]$ExerciseAdapters)
 
 # Run on a disposable, elevated Windows test machine. Never adopt an existing installation.
 $ErrorActionPreference = 'Stop'
@@ -63,10 +63,34 @@ try {
         throw 'Repair failed to restore payload or preserve profile.'
     }
     $result.steps.repair = 'passed'
+    if ($ExerciseAdapters) {
+        $helper = Join-Path $app 'bin\VrmPersistentAdapters.exe'
+        foreach ($pass in @('provision', 'repeat_provision')) {
+            & $helper provision-center
+            if ($LASTEXITCODE -ne 0) { throw "Native adapter setup returned $LASTEXITCODE on $pass." }
+            $deadline = [datetime]::UtcNow.AddSeconds(90)
+            do {
+                $devices = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'ROOT\VRMWORKSPACE\*')
+                if ($devices.Count -eq 6 -and !($devices | Where-Object Status -ne 'OK')) { break }
+                Start-Sleep -Seconds 2
+            } while ([datetime]::UtcNow -lt $deadline)
+            if ($devices.Count -ne 6 -or ($devices | Where-Object Status -ne 'OK')) {
+                throw "Expected six started VRM display adapters on $pass. Observed: $($devices | Out-String)"
+            }
+            & $helper verify-sides
+            if ($LASTEXITCODE -ne 0) { throw "Native adapter health check returned $LASTEXITCODE." }
+            $result.steps[$pass] = @($devices.InstanceId | Sort-Object)
+        }
+    }
     Invoke-Setup $uninstaller (Join-Path $release 'uninstall.log')
     if ((Test-Path -LiteralPath $registry) -or (Test-Path -LiteralPath $python) -or (Test-Path -LiteralPath $shortcuts) -or
         (Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash) { throw 'Uninstall postconditions failed.' }
     $result.steps.uninstall = 'passed'
+    if ($ExerciseAdapters) {
+        $remaining = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'ROOT\VRMWORKSPACE\*')
+        if ($remaining) { throw "Uninstall left VRM display devices present: $($remaining.InstanceId)." }
+        $result.steps.adapter_removal = 'passed'
+    }
 } finally {
     $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release 'installed-results.json') -Encoding UTF8
 }

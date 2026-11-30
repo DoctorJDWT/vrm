@@ -7,6 +7,7 @@ internal static class Program
     private static void Main()
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        PlacementChecks.Run();
         PointerChecks.Run();
         using var host = new MessageWindow();
         using var app = new MessageWindow();

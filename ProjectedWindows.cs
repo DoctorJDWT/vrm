@@ -10,7 +10,17 @@ internal sealed class ProjectedWindows(int count, Rectangle desktopBounds, bool 
 {
     public const int Bind = 0x8060, HitTest = 0x8061, Pick = 0x8062, Move = 0x8063;
     private readonly nint[] sources = new nint[count];
-    public volatile int MainZone;
+    private int mainZone;
+    public int MainZone
+    {
+        get => Volatile.Read(ref mainZone);
+        set
+        {
+            if (value == MainZone) return;
+            CancelMouseInput();
+            Volatile.Write(ref mainZone, value);
+        }
+    }
     private Action<Bitmap>? backdropRequest;
     public bool NeedsBackdrop => Volatile.Read(ref backdropRequest) != null;
     public void RequestBackdrop(Action<Bitmap> receive) => Interlocked.Exchange(ref backdropRequest, receive);
@@ -70,6 +80,7 @@ internal sealed class ProjectedWindows(int count, Rectangle desktopBounds, bool 
     public void Assign(int index, nint hwnd)
     {
         if ((uint)index >= sources.Length || Source(index) == hwnd) return;
+        if (index == pressedZone) CancelMouseInput();
         Volatile.Write(ref sources[index], hwnd);
         ResizeGesture(index, 1f);
     }
