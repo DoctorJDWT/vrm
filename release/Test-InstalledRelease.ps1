@@ -29,11 +29,16 @@ $result = [ordered]@{installer_sha256=$report.installer_sha256; windows=[Environ
 $manifest = Join-Path $app 'components.json'
 $python = Join-Path $app 'python\python.exe'
 $uninstaller = Join-Path $app 'unins000.exe'
+function Test-InstalledInventory {
+    & $python -IsB (Join-Path $PSScriptRoot 'verify_install.py') $app --report $reports[0].FullName
+    if ($LASTEXITCODE -ne 0) { throw 'Installed payload failed qualification inventory verification.' }
+}
 try {
     Invoke-Setup $installer (Join-Path $release 'install.log')
     if (!(Test-Path -LiteralPath $registry) -or (Get-FileHash -LiteralPath $manifest).Hash -ne $report.components_sha256) {
         throw 'Installed product registration or inventory mismatch.'
     }
+    Test-InstalledInventory
     $shell = New-Object -ComObject WScript.Shell
     foreach ($entry in @('VRM Workspace','Restore physical desktop','VRM Hybrid mode','VRM Window mode')) {
         $linkPath = Join-Path $shortcuts "$entry.lnk"
@@ -53,6 +58,7 @@ try {
     $fileHash = (Get-FileHash -LiteralPath $file).Hash
     Set-Content -LiteralPath $file -Value '# qualification repair fixture'
     Invoke-Setup $installer (Join-Path $release 'repair.log')
+    Test-InstalledInventory
     if ((Get-FileHash -LiteralPath $file).Hash -ne $fileHash -or (Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash) {
         throw 'Repair failed to restore payload or preserve profile.'
     }

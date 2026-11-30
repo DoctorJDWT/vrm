@@ -13,6 +13,40 @@ import verify
 import center_selection
 
 
+class ProducerActivation(unittest.TestCase):
+    def test_retries_a_point_in_a_display_gap_then_clicks_only_verified_producer(self):
+        hwnd = 19
+        point = (116, 116)
+        display = r"\\.\DISPLAY97"
+        foreground = [31]
+        clicks = []
+
+        def click(event, x, y):
+            clicks.append(event)
+            if event == verify.win32con.MOUSEEVENTF_LEFTUP:
+                foreground[0] = hwnd
+
+        with ExitStack() as mocks:
+            api = mocks.enter_context(patch.object(verify, "win32api"))
+            gui = mocks.enter_context(patch.object(verify, "win32gui"))
+            threads = mocks.enter_context(patch.object(verify, "win32process"))
+            mocks.enter_context(patch.object(verify.time, "sleep"))
+            threads.GetWindowThreadProcessId.return_value = (2, 11)
+            gui.EnumWindows.side_effect = lambda callback, arg: callback(hwnd, arg)
+            gui.GetWindowText.return_value = verify.TITLE
+            gui.GetForegroundWindow.side_effect = lambda: foreground[0]
+            gui.ClientToScreen.return_value = point
+            gui.WindowFromPoint.return_value = gui.GetAncestor.return_value = hwnd
+            api.MonitorFromPoint.side_effect = [None, 7, 7, 7]
+            api.GetMonitorInfo.return_value = {"Device": display}
+            api.GetCursorPos.side_effect = [(0, 0), point]
+            api.mouse_event.side_effect = click
+            verify.show_benchmark(SimpleNamespace(pid=11), display)
+            self.assertTrue(all(call.args == (7,) for call in api.GetMonitorInfo.call_args_list))
+            self.assertEqual(api.GetCursorPos.call_count, 2)
+            self.assertEqual(clicks, [verify.win32con.MOUSEEVENTF_LEFTDOWN, verify.win32con.MOUSEEVENTF_LEFTUP])
+
+
 class CenterFloor(unittest.TestCase):
     def test_replay_scores_unrounded_qpc_rate_at_floor(self):
         with tempfile.TemporaryDirectory() as temp:

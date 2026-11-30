@@ -1,4 +1,5 @@
 """Match an installed payload to the qualification kit before collecting measurements."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -20,9 +21,13 @@ def verify(root, report):
 
 
 if __name__ == "__main__":
-    report = json.loads(Path(__file__).with_name("build-results.json").read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("--report", type=Path, default=Path(__file__).with_name("build-results.json"))
+    args = parser.parse_args()
     try:
-        verify(Path(sys.argv[1]), report)
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+        verify(args.root, report)
     except (OSError, ValueError) as error:
         sys.exit(f"VRM qualification stopped. {error}")
     print(f"Installed payload matches installer SHA-256 {report['installer_sha256']}")
