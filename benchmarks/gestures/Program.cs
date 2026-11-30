@@ -4,11 +4,14 @@ using Vrm;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-        PlacementChecks.Run();
-        PointerChecks.Run();
+        if (args.Length == 0)
+        {
+            PlacementChecks.Run();
+            PointerChecks.Run();
+        }
         using var host = new MessageWindow();
         using var app = new MessageWindow();
         Environment.SetEnvironmentVariable("VRM_ZONE_HOST", host.Handle.ToString());
@@ -28,6 +31,13 @@ internal static class Program
         }
         zones.Present(pose, pose);
         zones.Assign(1, app.Handle);
+        if (args is ["--replay", var path])
+        {
+            CameraReplay.Run(path, zones, size, () => host.Moves.Count);
+            return;
+        }
+        if (args.Length != 0)
+            throw new ArgumentException("Expected --replay <camera trace>");
         var gestures = zones.Gestures;
         long now = Stopwatch.Frequency;
         void Sample(HandPose hand, int x, int elapsed = 40)
@@ -64,6 +74,19 @@ internal static class Program
         Check(zones.GestureScales == null, "A sustained open palm failed to restore the selection");
         DragAndRelease();
         Check(host.Moves.SequenceEqual([(2, app.Handle)]), "Drop must send exactly one move to the last held zone");
+
+        Hold(HandPose.Point, 10);
+        Hold(HandPose.Neutral, 4);
+        Sample(HandPose.Point, 150);
+        Check(gestures.VisiblePointer is { Engaged: true }, "A transient intermediate pose canceled selection");
+        Hold(HandPose.Neutral, 7);
+        Check(gestures.VisiblePointer == null, "Sustained neutral failed to hide the pointer");
+        Sample(HandPose.Point, 150);
+        Check(gestures.VisiblePointer is { Engaged: false }, "A passing point re-engaged a canceled selection");
+        Hold(HandPose.Closed, 12);
+        Check(zones.GestureScales == null, "A fist resized an app without a fresh dwell");
+        DragAndRelease();
+        Check(host.Moves.Count == 1, "A pinch moved an app without a fresh dwell");
 
         foreach (HandPose interruption in new[] { HandPose.Lost, HandPose.Neutral })
         {

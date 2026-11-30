@@ -22,8 +22,10 @@ internal static class Program
     }
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
+        RecoveryChecks.Run();
+        if (args.SequenceEqual(["--recovery-only"])) return;
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
         factory.EnumAdapters1(0, out var adapter).CheckError();
@@ -45,56 +47,78 @@ internal static class Program
             };
             form.Show();
             nint source = form.Handle;
-            using var chain = factory.CreateSwapChainForHwnd(device, source, new SwapChainDescription1
+            int attempt = 0;
+            string? failure = ProjectionRecovery.Run(CancellationToken.None, () => 0, (_, firstPresent) =>
             {
-                Width = 160, Height = 120, Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new(1, 0), BufferUsage = Usage.RenderTargetOutput,
-                BufferCount = 2, SwapEffect = SwapEffect.FlipDiscard
+                attempt++;
+                if (attempt > 1)
+                {
+                    capture.Dispose();
+                    context.ClearState();
+                    context.Flush();
+                }
+                using var chain = factory.CreateSwapChainForHwnd(device, source, new SwapChainDescription1
+                {
+                    Width = 160, Height = 120, Format = Format.B8G8R8A8_UNorm,
+                    SampleDescription = new(1, 0), BufferUsage = Usage.RenderTargetOutput,
+                    BufferCount = 2, SwapEffect = SwapEffect.FlipDiscard
+                });
+                VerifyFrame(attempt == 1 ? form.BackColor : Color.Gold, form.ClientSize);
+                firstPresent();
+                if (cycle == 0 && attempt == 1)
+                {
+                    // DXGI requires all back-buffer references to be released before ResizeBuffers.
+                    using var outstanding = chain.GetBuffer<ID3D11Texture2D>(0);
+                    var result = chain.ResizeBuffers(2, 160, 120, Format.Unknown, SwapChainFlags.None);
+                    if (result.Code != unchecked((int)0x887A0001))
+                        throw new InvalidOperationException($"Expected DXGI_ERROR_INVALID_CALL, received {result}.");
+                    result.CheckError();
+                }
+                foreach (var (size, color) in new[] { (new Size(240, 180), Color.ForestGreen), (new Size(96, 72), Color.RoyalBlue) })
+                {
+                    form.ClientSize = size;
+                    form.BackColor = color;
+                    chain.ResizeBuffers(2, (uint)size.Width, (uint)size.Height, Format.Unknown, SwapChainFlags.None).CheckError();
+                    VerifyFrame(color, size);
+                }
+                void VerifyFrame(Color color, Size size)
+                {
+                    using var buffer = chain.GetBuffer<ID3D11Texture2D>(0);
+                    using var target = device.CreateRenderTargetView(buffer);
+                    string last = "no texture";
+                    Until(() =>
+                    {
+                        context.ClearRenderTargetView(target, new(color.R / 255f, color.G / 255f, color.B / 255f, 1f));
+                        chain.Present(0, PresentFlags.None).CheckError();
+                        if (capture.View == null || capture.Timestamp == null) return false;
+                        using var resource = capture.View.Resource;
+                        using var texture = resource.QueryInterface<ID3D11Texture2D>();
+                        var desc = texture.Description;
+                        last = $"texture {desc.Width}x{desc.Height}";
+                        if (desc.Width != size.Width || desc.Height != size.Height) return false;
+                        desc.Usage = ResourceUsage.Staging;
+                        desc.CPUAccessFlags = CpuAccessFlags.Read;
+                        desc.BindFlags = BindFlags.None;
+                        using var staging = device.CreateTexture2D(desc);
+                        context.CopyResource(staging, texture);
+                        var mapped = context.Map(staging, 0, MapMode.Read);
+                        try
+                        {
+                            int offset = (size.Height / 2) * (int)mapped.RowPitch + (size.Width / 2) * 4;
+                            int pixel = Marshal.ReadInt32(mapped.DataPointer, offset) & 0xffffff;
+                            last += $" pixel {pixel:X6}";
+                            return pixel == (color.ToArgb() & 0xffffff);
+                        }
+                        finally { context.Unmap(staging, 0); }
+                    }, $"observe {color.Name} at {size.Width}x{size.Height}", () => last);
+                }
             });
-            VerifyFrame(form.BackColor, form.ClientSize);
-            foreach (var (size, color) in new[] { (new Size(240, 180), Color.ForestGreen), (new Size(96, 72), Color.RoyalBlue) })
-            {
-                form.ClientSize = size;
-                form.BackColor = color;
-                chain.ResizeBuffers(2, (uint)size.Width, (uint)size.Height, Format.Unknown, SwapChainFlags.None).CheckError();
-                VerifyFrame(color, size);
-            }
+            if (failure != null || attempt != (cycle == 0 ? 2 : 1))
+                throw new InvalidOperationException($"Swap chain recovery took {attempt} attempts. {failure}");
             form.Close();
             Until(() => capture.View == null && capture.Timestamp == null, "remove closed source");
             capture.Update(context, true, 0);
             Console.WriteLine($"Capture, grow, shrink and close passed (cycle {cycle + 1}).");
-
-            void VerifyFrame(Color color, Size size)
-            {
-                using var buffer = chain.GetBuffer<ID3D11Texture2D>(0);
-                using var target = device.CreateRenderTargetView(buffer);
-                string last = "no texture";
-                Until(() =>
-                {
-                    context.ClearRenderTargetView(target, new(color.R / 255f, color.G / 255f, color.B / 255f, 1f));
-                    chain.Present(0, PresentFlags.None).CheckError();
-                    if (capture.View == null || capture.Timestamp == null) return false;
-                    using var resource = capture.View.Resource;
-                    using var texture = resource.QueryInterface<ID3D11Texture2D>();
-                    var desc = texture.Description;
-                    last = $"texture {desc.Width}x{desc.Height}";
-                    if (desc.Width != size.Width || desc.Height != size.Height) return false;
-                    desc.Usage = ResourceUsage.Staging;
-                    desc.CPUAccessFlags = CpuAccessFlags.Read;
-                    desc.BindFlags = BindFlags.None;
-                    using var staging = device.CreateTexture2D(desc);
-                    context.CopyResource(staging, texture);
-                    var mapped = context.Map(staging, 0, MapMode.Read);
-                    try
-                    {
-                        int offset = (size.Height / 2) * (int)mapped.RowPitch + (size.Width / 2) * 4;
-                        int pixel = Marshal.ReadInt32(mapped.DataPointer, offset) & 0xffffff;
-                        last += $" pixel {pixel:X6}";
-                        return pixel == (color.ToArgb() & 0xffffff);
-                    }
-                    finally { context.Unmap(staging, 0); }
-                }, $"observe {color.Name} at {size.Width}x{size.Height}", () => last);
-            }
 
             void Until(Func<bool> ready, string operation, Func<string>? details = null)
             {

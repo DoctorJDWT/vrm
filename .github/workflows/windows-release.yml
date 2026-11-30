@@ -61,7 +61,8 @@ jobs:
         run: |
           $reports = @(Get-ChildItem release-input -Filter '*-build-results.json' -Recurse)
           if ($reports.Count -ne 1) { throw 'Expected one installer build.' }
-          ./release/Test-InstalledRelease.ps1 -ReleaseDirectory $reports[0].DirectoryName -ExerciseAdapters:('${{ matrix.scenario }}' -eq 'adapters')
+          $adapters = '${{ matrix.scenario }}' -eq 'adapters'
+          ./release/Test-InstalledRelease.ps1 -ReleaseDirectory $reports[0].DirectoryName -ExerciseAdapters:$adapters -ApproveDriverPublisher:$adapters -ExerciseWatchdog:(!$adapters)
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -12,6 +12,7 @@ internal static unsafe class CaptureInterop
     private static readonly Guid ItemInterop = new("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356");
     private static readonly Guid CaptureItem = new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
     private static readonly Guid SurfaceAccess = new("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1");
+    private static readonly Guid CaptureFrame = new("FA50C623-38DA-4B32-ACF3-FA9734AD800E");
     private static readonly Guid Texture = new("6F15AAF2-D208-4E89-9AB4-489535D34F9C");
 
     public static GraphicsCaptureItem ForMonitor(Rectangle bounds)
@@ -53,9 +54,20 @@ internal static unsafe class CaptureInterop
         finally { Marshal.Release(inspectable); }
     }
 
-    public static ID3D11Texture2D GetTexture(IDirect3DSurface surface)
+    public static ID3D11Texture2D GetTexture(Direct3D11CaptureFrame frame)
     {
-        nint pointer = MarshalInterface<IDirect3DSurface>.FromManaged(surface);
+        // Read IDirect3D11CaptureFrame::get_Surface at the ABI boundary. The render
+        // loop only needs the texture, so avoid projecting a surface wrapper per copy.
+        var owner = ((IWinRTObject)frame).NativeObject;
+        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(owner.ThisPtr, in CaptureFrame, out nint capture));
+        GC.KeepAlive(owner);
+        nint pointer = 0;
+        try
+        {
+            var getSurface = (delegate* unmanaged[Stdcall]<nint, nint*, int>)(*(nint**)capture)[6];
+            Marshal.ThrowExceptionForHR(getSurface(capture, &pointer));
+        }
+        finally { Marshal.Release(capture); }
         try
         {
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(pointer, in SurfaceAccess, out nint access));

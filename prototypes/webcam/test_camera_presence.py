@@ -83,6 +83,31 @@ class CameraReconnectTests(unittest.TestCase):
         self.assertEqual(tracker.frames, 1)
         self.assertEqual(tracker.latest[1], "Looking for a face")
 
+    def test_interrupted_calibration_starts_again_at_the_returned_face(self):
+        tracker, _ = self.make_tracker([Mock()])
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+        # The first seven tilted samples would dominate a mixed ten-sample median.
+        centers = [100] * 7 + [None] * 6 + [160] * 16
+        clock = self.enterContext(patch("preview.time"))
+        states = []
+
+        def frames():
+            for i, x in enumerate(centers):
+                clock.monotonic.return_value = 1 + i / 10
+                faces = None if x is None else np.array([[0, 0, 40, 40, x - 8, 90, x + 8, 90]])
+                tracker.detector.detect.return_value = (None, faces)
+                yield frame
+                states.append(tracker.latest)
+
+        clock.monotonic.return_value = 1.
+        tracker._frames = frames
+        tracker.track()
+        returned = states[13:]
+        self.assertTrue(all(status.startswith("Calibrating") for _, status in returned[:10]))
+        for eye, status in returned[10:]:
+            self.assertEqual(status, "Tracking")
+            np.testing.assert_allclose(eye, [0, 0, .83])
+
     def test_disconnected_camera_uses_capped_interruptible_backoff(self):
         original = Mock()
         original.read.return_value = False, None

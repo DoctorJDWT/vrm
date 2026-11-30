@@ -132,7 +132,7 @@ def build(args, payload, out):
                 break
     # Smoke-test the exact payload with an isolated interpreter and no global .NET installation.
     check("packaged_runtime", python, "-IsB", RELEASE / "smoke.py", payload)
-    for suite in ("prototypes/webcam", "benchmarks/desktop"):
+    for suite in ("prototypes/webcam", "benchmarks/desktop", "release"):
         check(suite, python, "-IsB", "-m", "unittest", "discover", "-s", ROOT / suite)
     check("pacing", "dotnet", "run", "--project", "benchmarks/pacing/PacingChecks.csproj", "-c", "Release")
     check("gestures", "dotnet", "run", "--project", "benchmarks/gestures/GestureChecks.csproj", "-c", "Release")

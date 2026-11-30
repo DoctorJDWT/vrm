@@ -48,6 +48,10 @@ class ProducerActivation(unittest.TestCase):
 
 
 class CenterFloor(unittest.TestCase):
+    def test_stage_gap_uses_only_events_inside_the_output_window(self):
+        self.assertEqual(center_selection.interval_summary([0, 100, 120, 170, 200, 500], 100, 200, 1000),
+                         "3 events, longest internal gap 50.00 ms")
+
     def test_replay_scores_unrounded_qpc_rate_at_floor(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

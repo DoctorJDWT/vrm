@@ -1,4 +1,5 @@
 """Durable recovery for a workspace entered from one active physical display."""
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -122,3 +123,45 @@ def wait_for_host(pid):
         win32event.WaitForSingleObject(handle, win32event.INFINITE)
     finally:
         handle.Close()
+
+
+@contextmanager
+def session_guard(session, args):
+    """Recover under the session mutex, then yield a stop event for an interactive launch."""
+    watching = args[:1] == ["--watch"]
+    restoring = args == ["--restore"]
+    at_login = args == ["--recover-pending"]
+    if watching:
+        wait_for_host(int(args[1]))
+
+    with ExitStack() as cleanup:
+        mutex = win32event.CreateMutex(None, False, MUTEX)
+        cleanup.callback(mutex.Close)
+        stop = win32event.CreateEvent(None, True, False, STOP)
+        cleanup.callback(stop.Close)
+        result = win32event.WaitForSingleObject(mutex, 0)
+        if result == win32event.WAIT_TIMEOUT and restoring:
+            win32event.SetEvent(stop)
+            result = win32event.WaitForSingleObject(mutex, 30000)
+        if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+            if watching or at_login:
+                yield None
+                return
+            raise RuntimeError("A VRM session is still running. Close it or use Restore physical desktop.")
+        cleanup.callback(win32event.ReleaseMutex, mutex)
+        if watching and (not PATH.exists() or json.loads(PATH.read_text(encoding="utf-8"))["id"] != args[2]):
+            yield None
+            return
+        win32event.ResetEvent(stop)
+        try:
+            restore(session)
+        except Exception as error:
+            # Windows removes RunOnce before invoking it. A disconnected monitor
+            # or rejected display change must leave a path to recovery at next login.
+            if at_login and PATH.exists():
+                try:
+                    login_recovery(True)
+                except OSError as registry_error:
+                    error.add_note(f"Could not rearm login recovery: {registry_error}")
+            raise
+        yield None if watching or restoring or at_login else stop

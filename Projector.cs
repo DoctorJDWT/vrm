@@ -1,6 +1,5 @@
 using Microsoft.Win32;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Vrm;
@@ -243,13 +242,8 @@ internal sealed class Projector : Form
             });
         }
 
-        string? error = null;
-        bool hasPresented = false;
-        long? recoveryStarted = null;
-        while (!stop.IsCancellationRequested)
-        {
-            int generation = Volatile.Read(ref displayGeneration);
-            try
+        string? error = ProjectionRecovery.Run(stop.Token, () => Volatile.Read(ref displayGeneration),
+            (displayChanged, firstPresent) =>
             {
                 var current = Screen.AllScreens.ToDictionary(screen => screen.DeviceName, screen => screen.Bounds);
                 bool SameBounds(Screen screen) =>
@@ -260,42 +254,18 @@ internal sealed class Projector : Form
                 int.TryParse(Environment.GetEnvironmentVariable("VRM_WORKSPACE_HOST_PID"), out int hostPid);
                 using var renderer = new ProjectionRenderer(zones, () => Volatile.Read(ref performanceSettings), hostPid);
                 Volatile.Write(ref activeRenderer, renderer);
-                renderer.Run(window, size, output.DeviceName, layouts, seconds, stop.Token, tracked, splitPointer,
-                    () => showFps, () => cameraHideHint, () => Volatile.Read(ref latestPose),
-                    () => Volatile.Read(ref trackerEnded), () => generation != Volatile.Read(ref displayGeneration),
-                    () =>
-                    {
-                        hasPresented = true;
-                        if (recoveryStarted is null)
-                            return;
-                        recoveryStarted = null;
-                        Console.WriteLine("Projection recovered after a display change.");
-                    });
-                break;
-            }
-            catch (Exception failure)
-            {
-                if (stop.IsCancellationRequested)
-                    break;
-                bool canRetryInvalidState = hasPresented || recoveryStarted.HasValue ||
-                    generation != Volatile.Read(ref displayGeneration);
-                if (!ProjectionRenderer.CanRecover(failure, canRetryInvalidState))
+                try
                 {
-                    error = failure.ToString();
-                    break;
+                    renderer.Run(window, size, output.DeviceName, layouts, seconds, stop.Token, tracked, splitPointer,
+                        () => showFps, () => cameraHideHint, () => Volatile.Read(ref latestPose),
+                        () => Volatile.Read(ref trackerEnded), displayChanged, firstPresent);
                 }
-                recoveryStarted ??= Stopwatch.GetTimestamp();
-                if (Stopwatch.GetElapsedTime(recoveryStarted.Value) >= TimeSpan.FromSeconds(8))
+                finally
                 {
-                    error = $"Projection could not recover after a display change. {failure}";
-                    break;
+                    Volatile.Write(ref activeRenderer, null);
+                    RemoveWindowProperty(window, PerformanceStatusProperty);
                 }
-                Console.Error.WriteLine($"Reconnecting projection: {failure.Message} (0x{failure.HResult:X8})");
-                if (stop.Token.WaitHandle.WaitOne(350))
-                    break;
-            }
-            finally { Volatile.Write(ref activeRenderer, null); }
-        }
+            });
 
         BeginInvoke(() =>
         {

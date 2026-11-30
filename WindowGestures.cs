@@ -130,11 +130,7 @@ internal sealed class WindowGestures
             default:
                 // Ignore momentary intermediate poses while closing or opening the hand.
                 if (heldFor >= TimeSpan.FromMilliseconds(220))
-                {
-                    holding = false;
-                    needsPoint = true;
-                    return Publish(null) || changed;
-                }
+                    return Reset() || changed;
                 return changed;
         }
     }

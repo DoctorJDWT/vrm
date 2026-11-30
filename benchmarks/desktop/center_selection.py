@@ -11,6 +11,12 @@ def trace_rows(log, prefix):
     return [line.removeprefix(prefix).split(",") for line in log.splitlines() if line.startswith(prefix)]
 
 
+def interval_summary(ticks, start, end, hz):
+    first, last = bisect_right(ticks, start), bisect_right(ticks, end)
+    gaps = (ticks[i] - ticks[i-1] for i in range(first + 1, last))
+    return f"{last-first} events, longest internal gap {1000*max(gaps, default=0)/hz:.2f} ms"
+
+
 def report(folder, floor):
     projector = (folder / "six-projector.log").read_text(encoding="utf-8")
     verification = (folder / "six-verification.log").read_text(encoding="utf-8")
@@ -35,10 +41,17 @@ def report(folder, floor):
         windows = trace_rows(round_log, "Center desktop window: ")
         if not source or not windows:
             raise ValueError(f"Round {number} is missing source or desktop timing.")
+        worst = min(windows, key=lambda row: int(row[2]) / (int(row[1]) - int(row[0])))
         for index, window in enumerate(windows, 1):
             start, end, observed, _, coalesced, unread, invalid = map(int, window)
             if not (source[0] <= start < end <= source[-1] and frame_ticks[0] <= start < end <= frame_ticks[-1]):
                 raise ValueError(f"Round {number} window {index} exceeds recorded trace coverage.")
+            if window is worst:
+                print(f"Round {number} lowest output interval {index}: {observed*hz/(end-start):.2f} FPS, "
+                      f"{coalesced} accumulated, {unread} unread, {invalid} invalid.")
+                for label, ticks in (("producer Present", source), ("capture selection", frame_ticks),
+                                     ("Center submission", submissions)):
+                    print(f"  {label}: {interval_summary(ticks, start, end, hz)}")
             if coalesced or unread or invalid:
                 continue
             clean += 1

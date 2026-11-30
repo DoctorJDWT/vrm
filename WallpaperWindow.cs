@@ -74,7 +74,7 @@ internal sealed class WallpaperWindow(string? title, IDirect3DDevice captureDevi
             using var newer = first is null ? null : pool!.TryGetNextFrame();
             var frame = newer ?? first;
             if (frame == null) return changed;
-            using var source = CaptureInterop.GetTexture(frame.Surface);
+            using var source = CaptureInterop.GetTexture(frame);
             var desc = source.Description;
             var contentSize = frame.ContentSize;
             if (desc.Width != contentSize.Width || desc.Height != contentSize.Height)

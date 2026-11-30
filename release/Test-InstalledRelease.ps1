@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$ReleaseDirectory, [switch]$ExerciseAdapters)
+param([Parameter(Mandatory)][string]$ReleaseDirectory, [switch]$ExerciseAdapters, [switch]$ExerciseWatchdog,
+      [switch]$ApproveDriverPublisher)
 
 # Run on a disposable, elevated Windows test machine. Never adopt an existing installation.
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,7 @@ $result = [ordered]@{installer_sha256=$report.installer_sha256; windows=[Environ
 $manifest = Join-Path $app 'components.json'
 $python = Join-Path $app 'python\python.exe'
 $uninstaller = Join-Path $app 'unins000.exe'
+$addedPublisher = $null
 function Test-InstalledInventory {
     & $python -IsB (Join-Path $PSScriptRoot 'verify_install.py') $app --report $reports[0].FullName
     if ($LASTEXITCODE -ne 0) { throw 'Installed payload failed qualification inventory verification.' }
@@ -63,8 +65,33 @@ try {
         throw 'Repair failed to restore payload or preserve profile.'
     }
     $result.steps.repair = 'passed'
+    if ($ExerciseWatchdog) {
+        $watchdogResult = Join-Path $release 'watchdog-results.json'
+        & $python -IsB (Join-Path $PSScriptRoot 'qualify_watchdog.py') --report $watchdogResult --installer-sha256 $report.installer_sha256
+        $watchdogCode = $LASTEXITCODE
+        $result.steps.watchdog = Get-Content -Raw -LiteralPath $watchdogResult | ConvertFrom-Json
+        if ($watchdogCode -ne 0 -and $watchdogCode -ne 77) { throw "Installed watchdog check returned $watchdogCode." }
+    }
     if ($ExerciseAdapters) {
         $helper = Join-Path $app 'bin\VrmPersistentAdapters.exe'
+        if ($ApproveDriverPublisher) {
+            # On a fresh interactive PC, Windows asks the operator about this publisher.
+            # The unattended test explicitly approves only the signer of the pinned catalog.
+            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $app 'bin\driver\mttvdd.cat')
+            $cert = $signature.SignerCertificate
+            if ($signature.Status -ne 'Valid' -or $cert.Thumbprint -ne '3CF8CF26D8BA266C3A483AB7D26D4A818E317D76') {
+                throw 'Unexpected driver catalog signature.'
+            }
+            if (!(Test-Path -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$($cert.Thumbprint)")) {
+                $store = [Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher', 'LocalMachine')
+                try {
+                    $store.Open('ReadWrite')
+                    $store.Add($cert)
+                    $addedPublisher = $cert.Thumbprint
+                } finally { $store.Close() }
+            }
+            $result.steps.approved_driver_publisher = $cert.Thumbprint
+        }
         foreach ($pass in @('provision', 'repeat_provision')) {
             $deviceSetup = Start-Process -FilePath $helper -ArgumentList 'provision-center' -PassThru -WindowStyle Hidden
             if (!$deviceSetup.WaitForExit(180000)) {
@@ -103,5 +130,6 @@ try {
     }
     throw
 } finally {
+    if ($addedPublisher) { Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPublisher\$addedPublisher" }
     $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release 'installed-results.json') -Encoding UTF8
 }

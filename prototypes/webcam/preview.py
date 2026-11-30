@@ -144,6 +144,8 @@ class HeadTracker:
                 self.presence.update(face_seen, now)
                 if face_seen:
                     self.detections += 1
+                    if calibrating and now - last_face > .45:
+                        calibrating.clear()
                     last_face = now
                     face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
                     eye_midpoint = (face[4:6] + face[6:8]) * 0.5
@@ -154,6 +156,7 @@ class HeadTracker:
                         calibrating.append(sample)
                         if len(calibrating) >= 10:
                             neutral_face = np.median(calibrating, axis=0)
+                            calibrating.clear()
                             smoother = OrbitSmoother()
                             eye = smoother.published
                         self.latest = (eye, "Calibrating - face the screen")

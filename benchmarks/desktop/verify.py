@@ -204,8 +204,9 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
         rates = [float(n) for n in re.findall(r" ([\d.]+) source presents/s", "\n".join(samples))]
         if not rates or covered_seconds(samples) < seconds - 4:
             raise RuntimeError(f"{role} source measurements unavailable.")
-        if role == "Center" and profile_center:
+        if role == "Center" and (profile_center or center_floor_fps is not None):
             print("Center producer intervals:", *samples, sep="\n", flush=True)
+        if role == "Center" and profile_center:
             for line in lines:
                 if re.fullmatch(r"Center source QPC: \d+(,\d+)*", line):
                     print(line, flush=True)
@@ -298,6 +299,9 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
         projected_lines = [line for line in projected.splitlines() if PROJECTED.search(line)][1 + observer_warmup:-1]
         inner = [[float(n) for n in row] for row in PROJECTED.findall("\n".join(projected_lines))]
         outer, complete_output = observations(observed, "Output")
+        if center_floor_fps is not None:
+            output_intervals = [line for line in observed.splitlines() if line.startswith("Output observation:")]
+            print("Scored Center output intervals:", *output_intervals[1:-1], sep="\n", flush=True)
         skipped = sum(int(row[1]) for row in inner)
         observer_skips = sum(int(row[1]) for row in outer)
         projector_misses = sum(int(row[3]) for row in inner)

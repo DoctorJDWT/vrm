@@ -1723,41 +1723,11 @@ def detach(name):
 def launch(first_run=None):
     global shutdown_event
     USER.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
-    watching = sys.argv[1:2] == ["--watch"]
-    restoring = sys.argv[1:] == ["--restore"]
-    at_login = sys.argv[1:] == ["--recover-pending"]
-    if watching:
-        recovery.wait_for_host(int(sys.argv[2]))
-    mutex = win32event.CreateMutex(None, False, recovery.MUTEX)
-    shutdown_event = win32event.CreateEvent(None, True, False, recovery.STOP)
-    acquired = False
-    try:
-        result = win32event.WaitForSingleObject(mutex, 0)
-        if result == win32event.WAIT_TIMEOUT and restoring:
-            win32event.SetEvent(shutdown_event)
-            result = win32event.WaitForSingleObject(mutex, 30000)
-        acquired = result in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED)
-        if not acquired:
-            if watching or at_login:
-                return
-            raise RuntimeError("A VRM session is still running. Close it or use Restore physical desktop.")
-        if watching and (not recovery.PATH.exists() or
-                json.loads(recovery.PATH.read_text(encoding="utf-8"))["id"] != sys.argv[3]):
+    with recovery.session_guard(sys.modules[__name__], sys.argv[1:]) as stop_event:
+        if stop_event is None:
             return
-        win32event.ResetEvent(shutdown_event)
+        shutdown_event = stop_event
         try:
-            recovery.restore(sys.modules[__name__])
-        except Exception as error:
-            # Windows removes a RunOnce value before invoking it. If the
-            # monitor is still disconnected, retain automatic recovery on
-            # the next login as well as the existing manual restore action.
-            if at_login and recovery.PATH.exists():
-                try:
-                    recovery.login_recovery(True)
-                except OSError as registry_error:
-                    error.add_note(f"Could not rearm login recovery: {registry_error}")
-            raise
-        if not (watching or restoring or at_login):
             args = sys.argv[1:]
             mode_path = ms.PATH.with_name("workspace-mode.json")
             mode = ms.load_preference(mode_path, "monitor")
@@ -1813,12 +1783,8 @@ def launch(first_run=None):
                 mode = next_mode
                 if mode not in ("window", "monitor", "hybrid"):
                     break
-    finally:
-        if acquired:
-            win32event.ReleaseMutex(mutex)
-        shutdown_event.Close()
-        shutdown_event = None
-        mutex.Close()
+        finally:
+            shutdown_event = None
 
 
 def session(on_ready=None, *, hybrid=False, workspace=None, home=None):

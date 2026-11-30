@@ -180,7 +180,7 @@ internal sealed class PaneCapture : IDisposable
         if (contentSize.Width != captureSize.Width || contentSize.Height != captureSize.Height)
             throw new DisplayUnavailableException($"Capture mode changed on {Layout.Screen.DeviceName}.");
 
-        using var texture = CaptureInterop.GetTexture(frame.Surface);
+        using var texture = CaptureInterop.GetTexture(frame);
         context.CopySubresourceRegion(Image, 0, 0, 0, 0, texture, 0, sourceBox);
         CaptureTimestamp = frame.SystemRelativeTime;
         Frames++;
