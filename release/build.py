@@ -150,8 +150,9 @@ def build(args, payload, out):
                  "files": {f.relative_to(payload).as_posix(): digest(f) for f in sorted(payload.rglob("*")) if f.is_file()}}
     (payload / "components.json").write_text(json.dumps(inventory, indent=2), encoding="utf-8")
     name = f"VRM-Workspace-{VERSION}-win-x64" + ("-TEST" if args.test else "")
-    # Inno expands $f to its quoted installer or uninstaller path.
-    sign_command = subprocess.list2cmdline([str(x) for x in signer]) + " $f"
+    # ISCC expands $q and $f after parsing /S. Literal nested quotes in /S
+    # cause it to split the SDK's "Program Files (x86)" path into arguments.
+    sign_command = f"$q{args.signtool}$q " + subprocess.list2cmdline(signer[1:]) + " $f"
     run(compiler, "/Qp", f"/DVersion={VERSION}", f"/DSetupName={name}", f"/DPayload={payload}",
         f"/DOut={out}", f"/DRedist={CACHE / 'vc_redist.x64.exe'}", f"/Svrm={sign_command}", RELEASE / "VRM.iss")
     installer = out / (name + ".exe")
