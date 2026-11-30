@@ -136,6 +136,12 @@ def build(args, payload, out):
         check(suite, python, "-IsB", "-m", "unittest", "discover", "-s", ROOT / suite)
     check("pacing", "dotnet", "run", "--project", "benchmarks/pacing/PacingChecks.csproj", "-c", "Release")
     check("gestures", "dotnet", "run", "--project", "benchmarks/gestures/GestureChecks.csproj", "-c", "Release")
+    check("projection_recovery", "dotnet", "run", "--project", "benchmarks/capture/CaptureChecks.csproj",
+          "-c", "Release", "--", "--recovery-only")
+    camera_env = {**os.environ, "VRM_TEST_RUNTIME_ROOT": str(payload)}
+    check("packaged_camera_stills", python, "-IsB", ROOT / "benchmarks/camera/verify_models.py", env=camera_env)
+    check("packaged_camera_motion", python, "-IsB", ROOT / "benchmarks/camera/verify_temporal.py",
+          "--cache", CACHE / "camera-fixtures", env=camera_env)
     check("native_adapter_scenarios", "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
           "-File", ROOT / "prototypes/adapter/Test-PersistentAdapters.ps1")
     check("packaged_display_enumeration", binary / "Vrm.exe", "--list",

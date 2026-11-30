@@ -1,5 +1,6 @@
 """Run VRM's face and hand models on public, hash-identified MediaPipe fixtures."""
 import hashlib
+import os
 from pathlib import Path
 import sys
 from urllib.request import urlopen
@@ -7,7 +8,8 @@ from urllib.request import urlopen
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "prototypes/webcam"))
+runtime = Path(os.environ.get("VRM_TEST_RUNTIME_ROOT", Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(runtime / "prototypes/webcam"))
 from hand_gestures import CLOSED, LOST, NEUTRAL, OPEN, POINT, HandLandmarks
 from preview import MODEL
 

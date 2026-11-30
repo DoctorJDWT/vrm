@@ -5,10 +5,12 @@ from contextlib import closing
 from hashlib import sha256
 from itertools import chain, groupby
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.request import urlopen
@@ -17,7 +19,8 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "prototypes/webcam"))
+runtime = Path(os.environ.get("VRM_TEST_RUNTIME_ROOT", ROOT))
+sys.path.insert(0, str(runtime / "prototypes/webcam"))
 import hand_gestures
 import preview
 from camera_presence import AWAY, PRESENT
@@ -27,10 +30,12 @@ from preview import HeadTracker, MODEL
 INTEL = "intel-iot-devkit/sample-videos/57978890822836f2b4743852f04f62fc511757e4"
 TF = "tensorflow/tfjs-models/c731b9ebbd6f4c9e8bf99b0df76bbdbf9c25b07f/hand-pose-detection/test_data"
 HEAD = "head-pose-face-detection-female.mp4"
+SECOND_HEAD = "head-pose-face-detection-male.mp4"
 HAND = "asl_hand.25fps.mp4"
 REFERENCE = "asl_hand.full.json"
 ASSETS = {
     HEAD: (INTEL, "e9290821ac0e0a186e8f5cae5e3b56e8062921642d46a5f65f1ca5b311811fc5"),
+    SECOND_HEAD: (INTEL, "994ca625f091d1422b93d97a4bd67c4de1e5ed7064c9079a68cd7526c96bfd68"),
     HAND: (TF, "57c10fb1eb76639edf43e9675213dcc495c51851e32a3592cacaa9437be4f37e"),
     REFERENCE: (TF, "34f5abb7ff4d35e2ab631760d10d9c12f982596d0a24961445dc020de69d46b4"),
 }
@@ -116,9 +121,63 @@ def head_replay(directory):
             "Face-free interval changed held pose or detected a face")
     require(result["initial_detections"] == 7, "Invalid interrupted calibration setup")
     require(left > .025 and right < -.025, "Signed tilt response missing")
+    require(all(row[2] != AWAY for row in motion[6:]), "Visible tilted face triggered an away transition")
     require(hold == 5 and away == 36 and present == 6 and returned[0][1] == "Tracking",
             "Unexpected loss/reacquisition timing")
     require(tracking == 10, "Interrupted calibration reused samples from before face loss")
+
+
+def compare_roll(directory):
+    # Compare on identical decoded frames. Alternate execution order to reduce timing bias.
+    def network():
+        return cv2.FaceDetectorYN.create(str(MODEL), "", (320, 240), .82, .3, 32)
+
+    upright = network()
+    roll_detector = network()
+    for name, count, fps in [(HEAD, 1615, 12), (SECOND_HEAD, 1604, 12), (HAND, 325, 25), ("wall", 325, 12)]:
+        sampler = preview.FaceSampler(roll_detector)
+        # Give the negative recordings a recently tracked, rolled face to lose.
+        if name in (HAND, "wall"):
+            for i, frame in enumerate(frames(directory / HEAD, 64, 105, 12)):
+                warmup = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
+                sample = sampler.sample(warmup, (i - 41) / 12)
+            require(sample is not None and sampler.orientation, "Negative replay must begin after a rolled face")
+        detections = [0, 0]
+        tilted = [0, 0]
+        times = [[], []]
+        source = directory / (HEAD if name == "wall" else name)
+        for i, frame in enumerate(frames(source, 0, count, fps)):
+            if name == "wall":
+                frame = frame[:, :frame.shape[1] // 8]
+            small = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
+            for mode in ((0, 1) if i % 2 else (1, 0)):
+                start = time.perf_counter_ns()
+                if mode:
+                    sample = sampler.sample(small, i / fps)
+                    seen = sample is not None
+                else:
+                    _, faces = upright.detect(small)
+                    seen = faces is not None and len(faces) > 0
+                times[mode].append((time.perf_counter_ns() - start) / 1e6)
+                detections[mode] += seen
+                if seen and name == SECOND_HEAD and 250 <= i < 300:
+                    if mode:
+                        x, y = sample[:2]
+                    else:
+                        face = max(faces, key=lambda row: row[2] * row[3])
+                        x, y = (face[4:6] + face[6:8]) * .5
+                    # Visual annotation in the native 320x240 input, around the tilted face.
+                    tilted[mode] += int(178 <= x <= 235 and 60 <= y <= 115)
+        quantiles = np.round(np.percentile(times, [50, 95], axis=1).T, 3)
+        print(name, "upright / roll detections", detections, "p50/p95 ms", quantiles.tolist(),
+              "mean ms", np.round(np.mean(times, axis=1), 3).tolist(), flush=True)
+        if name in (HEAD, SECOND_HEAD):
+            require(detections[1] > detections[0], f"No face coverage improvement on {name}")
+            if name == SECOND_HEAD:
+                print("Held-out tilt, frames 250..299: eye midpoint inside face region", tilted, flush=True)
+                require(tilted[1] > tilted[0], "No held-out tilt improvement inside the annotated face region")
+        else:
+            require(detections == [0, 0], f"Spurious face on {name}")
 
 
 def hands_replay(directory, trace_path):
@@ -204,10 +263,11 @@ def main():
     cv2.setNumThreads(1)
     print("OpenCV", cv2.__version__, "NumPy", np.__version__, flush=True)
     head_replay(args.cache)
+    compare_roll(args.cache)
     with tempfile.TemporaryDirectory() as scratch:
         trace = Path(scratch) / "poses.csv"
         hands_replay(args.cache, trace)
-        subprocess.run(["dotnet", "run", "--project", str(ROOT / "benchmarks/gestures/GestureChecks.csproj"),
+        subprocess.run(["dotnet", "run", "-c", "Release", "--project", str(ROOT / "benchmarks/gestures/GestureChecks.csproj"),
                         "--", "--replay", str(trace)], check=True)
 
 

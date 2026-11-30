@@ -10,6 +10,8 @@ Get-FileHash .\VRM-Workspace-*-win-x64*.exe -Algorithm SHA256
 
 A build with TEST in the name uses a local test certificate and Windows may identify its publisher as unknown. Use it only on the designated test PC. A public release must show a valid trusted publisher in the Digital Signatures tab. Leave the machine's trusted root store unchanged.
 
+On first driver installation Windows may show a separate publisher prompt after elevation. The bundled Virtual Display Driver 25.7.23 catalog is signed by SignPath Foundation. Record whether Windows requested publisher approval, along with the outcome of cancellation or approval.
+
 | Test | Action | Pass condition |
 | --- | --- | --- |
 | Clean offline install | On a PC without VRM, Python, .NET SDK, Zig, uv or an existing virtual display driver, disconnect the network and run the installer. Use the default folder. | Setup finishes. Start contains VRM Workspace and Restore physical desktop. No package downloads or developer tools are needed. |

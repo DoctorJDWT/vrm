@@ -7,7 +7,7 @@ import numpy as np
 
 from camera_presence import AWAY, PRESENT, UNKNOWN, CameraPresence
 from layout_preview import LayoutPreview
-from preview import HeadTracker
+from preview import FaceSampler, HeadTracker
 
 
 class CameraPresenceTests(unittest.TestCase):
@@ -82,6 +82,28 @@ class CameraReconnectTests(unittest.TestCase):
         tracker.hands.offer.assert_called_once_with(frame)
         self.assertEqual(tracker.frames, 1)
         self.assertEqual(tracker.latest[1], "Looking for a face")
+
+    def test_roll_recovery_preserves_camera_coordinates_and_uses_one_pass_per_frame(self):
+        frame = np.zeros((240, 320, 3), np.uint8)
+        detector = Mock()
+        sampler = FaceSampler(detector)
+        eye = np.array([115., 70.])
+
+        def detection(center):
+            return (None, np.array([[0, 0, 42, 50, *center, *center]]))
+
+        detector.detect.return_value = detection(eye)
+        np.testing.assert_allclose(sampler.sample(frame, 0.), [*eye, 42])
+        detector.detect.return_value = (None, None)
+        self.assertIsNone(sampler.sample(frame, .08))
+        self.assertIsNone(sampler.sample(frame, .16))
+        rotated_eye = cv2.getRotationMatrix2D((160, 120), -45, 1) @ [*eye, 1.]
+        detector.detect.return_value = detection(rotated_eye)
+        np.testing.assert_allclose(sampler.sample(frame, .24), [*eye, 42])
+        detector.detect.return_value = detection(eye)
+        np.testing.assert_allclose(sampler.sample(frame, 1.), [*eye, 42])
+        self.assertIs(detector.detect.call_args.args[0], frame)
+        self.assertEqual(detector.detect.call_count, 5)
 
     def test_interrupted_calibration_starts_again_at_the_returned_face(self):
         tracker, _ = self.make_tracker([Mock()])

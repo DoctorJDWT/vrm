@@ -47,6 +47,37 @@ class OrbitSmoother:
         return self.published
 
 
+class FaceSampler:
+    """Track a recently seen face through a roll, using one YuNet pass per frame."""
+    turns = tuple(cv2.getRotationMatrix2D((160, 120), angle, 1) for angle in (45, -45))
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.orientation = 0
+        self.last_seen = None
+
+    def sample(self, frame, now):
+        recent = self.last_seen is not None and now - self.last_seen <= .45
+        if not recent:
+            self.orientation = 0
+        transform = None
+        if self.orientation:
+            transform = self.turns[self.orientation - 1]
+            frame = cv2.warpAffine(frame, transform, (320, 240))
+        _, faces = self.detector.detect(frame)
+        if faces is None or len(faces) == 0:
+            if recent:
+                self.orientation = (self.orientation + 1) % 3
+            return None
+        self.last_seen = now
+        face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
+        eye = (face[4:6] + face[6:8]) * .5
+        if transform is not None:
+            inverse = cv2.invertAffineTransform(transform)
+            eye = inverse[:, :2] @ eye + inverse[:, 2]
+        return np.array([*eye, max(12, face[2])])
+
+
 class HeadTracker:
     def __init__(self, camera_index, model, mirrored, hands=None):
         self.camera_index = camera_index
@@ -121,6 +152,7 @@ class HeadTracker:
                     self.hands.clear_frame()
 
     def track(self):
+        sampler = FaceSampler(self.detector)
         calibrating = []
         neutral_face = None
         smoother = OrbitSmoother()
@@ -139,18 +171,14 @@ class HeadTracker:
                     calibrating.clear()
 
                 small = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
-                _, faces = self.detector.detect(small)
-                face_seen = faces is not None and len(faces) > 0
+                sample = sampler.sample(small, now)
+                face_seen = sample is not None
                 self.presence.update(face_seen, now)
                 if face_seen:
                     self.detections += 1
                     if calibrating and now - last_face > .45:
                         calibrating.clear()
                     last_face = now
-                    face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
-                    eye_midpoint = (face[4:6] + face[6:8]) * 0.5
-                    sample = np.array([*eye_midpoint, max(12, face[2])])
-
                     previous_eye = eye
                     if neutral_face is None:
                         calibrating.append(sample)
