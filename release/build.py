@@ -106,7 +106,7 @@ def build(args, payload, out):
     source = payload / "prototypes/webcam"
     source.mkdir(parents=True)
     for name in ("workspace", "desktop_session", "recovery", "preview", "monitor_settings",
-                 "layout_preview", "glass_panel", "workspace_styles", "camera_presence", "camera_capture",
+                 "layout_preview", "glass_panel", "workspace_styles", "settings_pages", "camera_presence", "camera_capture",
                  "window_zones", "hand_gestures"):
         shutil.copy2(ROOT / f"prototypes/webcam/{name}.py", source)
     (binary / "webcam").mkdir()
@@ -132,6 +132,7 @@ def build(args, payload, out):
                 break
     # Smoke-test the exact payload with an isolated interpreter and no global .NET installation.
     check("packaged_runtime", python, "-IsB", RELEASE / "smoke.py", payload)
+    check("packaged_camera_absent", python, "-IsB", RELEASE / "check_pose_stream.py", payload)
     for suite in ("prototypes/webcam", "benchmarks/desktop", "release"):
         check(suite, python, "-IsB", "-m", "unittest", "discover", "-s", ROOT / suite)
     check("pacing", "dotnet", "run", "--project", "benchmarks/pacing/PacingChecks.csproj", "-c", "Release")

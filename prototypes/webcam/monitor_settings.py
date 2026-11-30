@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -111,11 +112,20 @@ def load(source=None):
 def save(settings, *, destination=None):
     destination = destination or PATH
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=destination.parent, delete=False, mode="w", encoding="utf-8") as f:
-        path = Path(f.name)
+    temp = NamedTemporaryFile(dir=destination.parent, delete=False, mode="w", encoding="utf-8")
+    path = Path(temp.name)
     try:
-        path.write_text(json.dumps(settings), encoding="utf-8")
-        os.replace(path, destination)
+        with temp:
+            json.dump(settings, temp)
+        # Windows rejects replacement while another reader holds a non-delete-sharing handle.
+        for attempt in range(5):
+            try:
+                os.replace(path, destination)
+                break
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                time.sleep(.02 * (attempt + 1))
     finally:
         path.unlink(missing_ok=True)
 

@@ -6,7 +6,7 @@ import os
 import re
 import uuid
 import winreg
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 import subprocess
 import sys
@@ -17,6 +17,7 @@ import time
 
 from camera_presence import AWAY, PRESENT, UNKNOWN
 import monitor_settings as ms
+from settings_pages import SettingsWidgets, build_saved_layouts, build_tutorial
 import recovery
 import pywintypes
 import win32api as api
@@ -177,12 +178,55 @@ def display_wallpaper(engine, output):
     return path
 
 
+def _wait_or_kill(process):
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def _stop_tracker(process):
+    try:
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+    finally:
+        try:
+            if process.poll() is None:
+                process.terminate()
+        finally:
+            _wait_or_kill(process)
+
+
+def _stop_projector(process, close):
+    if process.poll() is None:
+        try:
+            close()
+        finally:
+            _wait_or_kill(process)
+
+
+def _stop_verifier(process):
+    try:
+        process.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        _wait_or_kill(process)
+
+
 class PreviewStartupError(RuntimeError):
     pass
 
 
 def run_preview(devices, output, verify=False, settings=None, layout_notice=None, capacity=None,
                 reopen=None, on_ready=None, window_workspace=None, stop_event=None, *, projector_exe=None):
+    with ExitStack() as resources:
+        return _run_preview(resources, devices, output, verify, settings, layout_notice, capacity,
+                            reopen, on_ready, window_workspace, stop_event, projector_exe=projector_exe)
+
+
+def _run_preview(resources, devices, output, verify, settings, layout_notice, capacity,
+                 reopen, on_ready, window_workspace, stop_event, *, projector_exe):
     settings = settings or ms.load()
     profile = window_workspace.profile if window_workspace else ms.PATH
     hybrid_home = window_workspace.home if window_workspace else None
@@ -190,6 +234,7 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
     capacity = len(devices) if capacity is None else capacity
     requested = None
     controls = tk.Tk()
+    resources.callback(controls.destroy)
     controls.withdraw()
     controls.iconbitmap(default=str(WORKSPACE_ICON))
     controls.title("VRM workspace controls")
@@ -198,9 +243,13 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
     from layout_preview import LayoutPreview
     channel = "Local\\VRMLayout-" + uuid.uuid4().hex
     settings_event = win32event.CreateEvent(None, False, False, channel + "-settings")
+    resources.callback(settings_event.Close)
     restart_event = win32event.CreateEvent(None, False, False, channel + "-restart")
+    resources.callback(restart_event.Close)
     ready_event = win32event.CreateEvent(None, True, False, channel + "-ready")
+    resources.callback(ready_event.Close)
     bridge = LayoutPreview(channel)
+    resources.callback(bridge.close)
     wallpaper_path = ms.PATH.with_name("live-wallpaper.json")
     saved_wallpaper = ms.load_preference(wallpaper_path, {})
     active_engine = None
@@ -226,6 +275,8 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
         active_wallpaper = None
         wallpaper_deadline = 0
         wallpaper_status.set("")
+
+    resources.callback(stop_wallpaper)
 
     def save_wallpaper(candidate):
         nonlocal saved_wallpaper
@@ -497,6 +548,7 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
         controls.withdraw()
         return True
     panel = Glass(controls, "Workspace settings", dismiss, remember_position)
+    resources.callback(panel.set_escape_hotkey, False)
 
     def report_layout_save_error(message):
         if controls.winfo_viewable():
@@ -619,7 +671,7 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
             LOADING: "Loading hand tracking. First use may take a moment.",
             READY: ("Point at an app until the dot turns blue. Pinch to grab, then point to drop. "
                     "Hold a fist to shrink the selected app or an open palm to expand it."),
-            UNAVAILABLE: "Hand tracking could not start. Turn it off and on to retry.",
+            UNAVAILABLE: "Hand tracking is unavailable. It will retry automatically.",
         }
 
         def poll_hands():
@@ -732,7 +784,7 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
                     if status == LOADING:
                         draw("The hand tracker is loading. Press Space when your hand is in view.")
                     elif status == UNAVAILABLE:
-                        draw("Hand tracking could not start. Press Esc and toggle Hand gestures off and on.")
+                        draw("Hand tracking will retry automatically. Press Space when it detects your hand again.")
                     elif hand_seen:
                         draw("Hand detected, but there were too few pointing samples. Extend your index finger and press Space.")
                     else:
@@ -990,11 +1042,6 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
         ttk.Label(frame, text=title, style="Section.TLabel").grid(sticky="w", pady=(0, gap))
         return frame
 
-    def hint(parent, message):
-        label = ttk.Label(parent, text=message, style="Status.TLabel")
-        panel.wrap(label)
-        label.grid(sticky="ew", pady=(0, gap))
-
     def run_action(command):
         # Let file pickers, confirmations and the layout editor handle Escape while they are open.
         panel.set_escape_hotkey(False)
@@ -1004,38 +1051,8 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
             if controls.winfo_viewable() and child.poll() is None and requested is None:
                 panel.set_escape_hotkey(True)
 
-    def action(parent, text, command, *, style="TButton"):
-        button = ttk.Button(parent, text=text, command=lambda: run_action(command), style=style)
-        button.grid(sticky="w", pady=(0, gap))
-        return button
-
-    def switch(parent, label, variable, command=None):
-        control = ttk.Checkbutton(parent, text=label, variable=variable, style="Switch.TCheckbutton",
-                                  command=(lambda: run_action(command)) if command else None)
-        control.grid(sticky="w", pady=(0, gap))
-        return control
-
-    def action_row(parent, actions):
-        row = ttk.Frame(parent)
-        row.grid(sticky="ew")
-        buttons = [ttk.Button(row, text=label, command=lambda command=command: run_action(command))
-                   for label, command in actions]
-        for column, button in enumerate(buttons):
-            row.columnconfigure(column, weight=1)
-            button.grid(row=0, column=column, sticky="ew", padx=(gap if column else 0, 0))
-        required_width = sum(button.winfo_reqwidth() for button in buttons) + gap * (len(buttons) - 1)
-
-        def reflow(event):
-            stacked = event.width < required_width
-            for index, button in enumerate(buttons):
-                if stacked:
-                    button.grid_configure(row=index, column=0, columnspan=len(buttons),
-                                          padx=0, pady=(gap if index else 0, 0))
-                else:
-                    button.grid_configure(row=0, column=index, columnspan=1,
-                                          padx=(gap if index else 0, 0), pady=0)
-
-        row.bind("<Configure>", reflow)
+    widgets = SettingsWidgets(panel, run_action)
+    hint, action, switch, action_row = widgets.hint, widgets.action, widgets.switch, widgets.action_row
 
     def recenter():
         win32event.SetEvent(bridge.recenter)
@@ -1114,21 +1131,6 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
         hint(monitors, "Attaches Left and Right to Center. Move Center to reposition the group.")
 
     if not verify:
-        layouts_path = ms.PATH.with_name("saved-layouts.json")
-        layouts_section = section("Workspace", "Saved layouts")
-        hint(layouts_section, "Select a saved layout to apply it. Save current layout creates a new preset from the active layout.")
-        thumbnails = ttk.Frame(layouts_section)
-        thumbnails.grid(sticky="ew")
-        tiles = []
-        screen_width = float(sys.argv[sys.argv.index("--screen-width")+1]) if "--screen-width" in sys.argv else .70
-
-        def highlight_layout():
-            current = ms.layout_snapshot(settings, devices)
-            for entry, tile in zip(layouts, tiles):
-                active = entry["panes"] == current
-                tile.configure(style="Apply.TButton" if active else "TButton",
-                               text=tile.layout_label + (" (current)" if active else ""))
-
         def apply_saved_layout(layout):
             if requested is not None or child.poll() is not None:
                 return
@@ -1144,76 +1146,11 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
                 return
             refresh_layout_controls()
 
-        def update_layouts(candidate, focus_index):
-            try:
-                ms.save(candidate, destination=layouts_path)
-            except OSError as error:
-                panel.prompt("Saved layouts", str(error))
-                return
-            layouts[:] = candidate
-            draw_layouts()
-            (tiles[min(focus_index, len(tiles) - 1)] if tiles else save_layout_button).focus_set()
+        screen_width = float(sys.argv[sys.argv.index("--screen-width")+1]) if "--screen-width" in sys.argv else .70
 
-        def save_current_layout():
-            current = ms.layout_snapshot(settings, devices)
-            existing = next((i for i, entry in enumerate(layouts) if entry["panes"] == current), None)
-            if existing is not None:
-                tiles[existing].focus_set()
-                return
-            names = {entry["name"] for entry in layouts}
-            number = next(i for i in range(1, len(layouts) + 2) if f"Layout {i}" not in names)
-            update_layouts([*layouts, {"name": f"Layout {number}", "panes": current}], len(layouts))
-
-        def edit_layout_name(layout, index):
-            from tkinter import simpledialog
-            name = simpledialog.askstring(
-                "Rename layout", "Layout name", parent=controls, initialvalue=layouts[index]["name"])
-            if name and name.strip():
-                update_layouts([*layouts[:index], {"name": name.strip(), "panes": layout}, *layouts[index + 1:]], index)
-
-        def draw_layouts():
-            for tile in tiles:
-                tile.master.destroy()
-            tiles.clear()
-            for index, entry in enumerate(layouts):
-                layout = entry["panes"]
-                label = entry["name"]
-                image = ms.layout_thumbnail(thumbnails, layout, screen_width, panel.px(80), panel.px(45))
-                card = ttk.Frame(thumbnails)
-                tile = ttk.Button(card, text=label, image=image, compound="top",
-                                  command=lambda layout=layout: run_action(lambda: apply_saved_layout(layout)))
-                tile.layout_label = label
-                tile.layout_image = image
-                tile.bind("<Return>", lambda event: event.widget.invoke())
-                tile.grid(sticky="ew", pady=(0, gap))
-                action_row(card, (
-                    ("Rename", lambda layout=layout, index=index: edit_layout_name(layout, index)),
-                    ("Remove", lambda index=index: update_layouts(layouts[:index] + layouts[index + 1:], index)),
-                ))
-                tiles.append(tile)
-            reflow_layouts(thumbnails.winfo_width())
-            highlight_layout()
-
-        def reflow_layouts(width):
-            if tiles:
-                tile_width = max(tile.master.winfo_reqwidth() for tile in tiles)
-                columns = max(1, min(3, width // (tile_width + gap)))
-                for index, tile in enumerate(tiles):
-                    row, column = divmod(index, columns)
-                    tile.master.grid(row=row, column=column, sticky="nsew", padx=(0, gap), pady=(0, gap))
-
-        thumbnails.bind("<Configure>", lambda event: reflow_layouts(event.width))
-        save_layout_button = action(layouts_section, "Save current layout", save_current_layout)
-        try:
-            layouts = ms.load_layouts(layouts_path)
-        except (OSError, ValueError) as error:
-            layouts = []
-            save_layout_button.state(["disabled"])
-            status = ttk.Label(layouts_section, text=str(error), style="Error.TLabel")
-            panel.wrap(status)
-            status.grid(sticky="ew")
-        else:
-            draw_layouts()
+        highlight_layout = build_saved_layouts(
+            section("Workspace", "Saved layouts"), widgets, screen_width,
+            lambda: ms.layout_snapshot(settings, devices), apply_saved_layout)
 
     visibility = section("Tracking & input", "Camera visibility")
     camera_enabled = tk.BooleanVar(controls, auto_hide)
@@ -1456,36 +1393,8 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
     recovery_hint.grid(sticky="ew", pady=(0, gap))
     action(recovery_section, "Restore physical desktop", close)
 
-    try_tracking = section(tutorial, "1. Try head tracking")
-    hint(try_tracking, "Face the screen and select Recenter. Close Settings, then lean gently left or right "
-                       "to see the workspace respond. Reopen Settings from the VRM tray icon to continue.")
-    action(try_tracking, "Recenter", recenter)
-
-    try_layout = section(tutorial, "2. Preview a new layout")
-    surface = "zone" if window_workspace else "monitor"
-    hint(try_layout, f"In the layout editor, drag a {surface} to move it or drag a corner to resize it. "
-                     "Try Curvature under Placement. Select Apply layout to keep your changes or Cancel to discard them.")
-    action(try_layout, f"Edit {surface} layout", adjust)
-
-    try_apps = section(tutorial, "3. Move an app")
-    if window_workspace:
-        desktop = "virtual home display" if hybrid_home else "main desktop zone"
-        hint(try_apps, f"Close Settings and open an app on the {desktop}. Click + in an empty zone and select "
-                       "the app. Ctrl+click a filled zone to pick a different app, or drag its title bar to move it.")
-        if len(devices) == 1:
-            hint(try_apps, "Use Add zone in the layout editor if your layout only has the desktop.")
-    else:
-        hint(try_apps, "Close Settings and open an app. Drag its title bar from one VRM monitor to another.")
-        if len(devices) == 1 and not verify:
-            hint(try_apps, "Use Add monitor in the layout editor if your layout only has one monitor.")
-
-    explore = section(tutorial, "4. Explore more")
-    hint(explore, "Pick a workspace background in Appearance. " + (
-        "In Tracking & input, turn on Enable hand gestures and choose Calibrate pointing to try hand controls."
-        if window_workspace else
-        "In Displays & performance, turn on Show FPS overlay to see how often each monitor updates."
-    ))
-    hint(explore, "Use Close workspace in the VRM tray menu, or press Ctrl+Alt+F12, to return to your physical desktop.")
+    build_tutorial(section, widgets, tutorial, window_mode=bool(window_workspace), hybrid_home=hybrid_home,
+                   single_pane=len(devices) == 1, verify=verify, recenter=recenter, adjust=adjust)
 
     pages[active_page].grid(row=0, column=0, sticky="ew")
     select_section(active_page)
@@ -1603,41 +1512,22 @@ def run_preview(devices, output, verify=False, settings=None, layout_notice=None
                 raise PreviewStartupError("The projector stopped before all monitors supplied a frame.")
             raise RuntimeError("Desktop preview stopped unexpectedly")
     finally:
-        if window_workspace:
-            window_workspace.detach()
-        panel.set_escape_hotkey(False)
-        if child and child.poll() is None:
-            close()
-            try:
-                child.wait(5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-        if pose:
-            if pose.poll() is None:
-                pose.terminate()
-            pose.wait()
-        if verification is not None:
-            # The projector closed before poll collected a verdict. Only a
-            # verifier already finished at teardown can certify this session.
-            verification_code = verification.poll()
-            try:
-                verification.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                verification.terminate()
-                verification.wait()
-        if render_log:
-            render_log.close()
-        if results:
-            results.close()
-        try:
-            stop_wallpaper()
-        finally:
-            bridge.close()
-            settings_event.Close()
-            restart_event.Close()
-            ready_event.Close()
-            controls.destroy()
+        with ExitStack() as cleanup:
+            if results:
+                cleanup.callback(results.close)
+            if render_log:
+                cleanup.callback(render_log.close)
+            if verification is not None:
+                cleanup.callback(_stop_verifier, verification)
+            if pose:
+                cleanup.callback(_stop_tracker, pose)
+            if child:
+                cleanup.callback(_stop_projector, child, close)
+            if window_workspace:
+                cleanup.callback(window_workspace.detach)
+            if verification is not None:
+                # Only a verifier already finished when teardown starts can certify this session.
+                verification_code = verification.poll()
     if qualification:
         if verification_code is None:
             raise RuntimeError(f"Qualification was interrupted. Results: {results.name}")

@@ -79,7 +79,7 @@ class FaceSampler:
 
 
 class HeadTracker:
-    def __init__(self, camera_index, model, mirrored, hands=None):
+    def __init__(self, camera_index, model, mirrored, hands=None, *, wait_for_camera=False):
         self.camera_index = camera_index
         self.mirrored = mirrored
         self.hands = hands
@@ -91,14 +91,18 @@ class HeadTracker:
         self.frames = 0
         self.detections = 0
         self.worker = threading.Thread(target=self.track, daemon=True)
-        self.camera = self._open_camera()
+        # The workspace can render its neutral pose while the camera starts or reconnects.
+        self.camera = None if wait_for_camera else self._open_camera()
         if self.camera is None:
-            raise RuntimeError(f"Camera {camera_index} could not be opened. Close any app using it and retry.")
+            if not wait_for_camera:
+                raise RuntimeError(f"Camera {camera_index} could not be opened. Close any app using it and retry.")
+            self.latest = (NEUTRAL, f"Connecting to camera {camera_index}")
         try:
             self.detector = cv2.FaceDetectorYN.create(str(model), "", (320, 240), 0.82, 0.3, 32)
             self.worker.start()
         except BaseException:
-            self.camera.release()
+            if self.camera is not None:
+                self.camera.release()
             raise
 
     def _open_camera(self):
@@ -131,7 +135,8 @@ class HeadTracker:
                 received = False
             except (cv2.error, OSError):
                 received = False
-            if received:
+            if (received and isinstance(frame, np.ndarray) and frame.dtype == np.uint8 and
+                    frame.ndim == 3 and frame.shape[2] == 3 and frame.size):
                 if failures or retry_delay > .25:
                     self.latest = (self.latest[0], "Looking for a face")
                 failures = 0
@@ -767,7 +772,8 @@ def main():
                 from hand_gestures import HandWorker
                 hands = HandWorker(bridge, args.mirrored_camera)
                 cleanup.callback(hands.close)
-        tracker = HeadTracker(args.camera, args.model, args.mirrored_camera, hands)
+        tracker = HeadTracker(args.camera, args.model, args.mirrored_camera, hands,
+                              wait_for_camera=args.stream_pose)
         cleanup.callback(tracker.close)
         if args.probe is not None:
             time.sleep(args.probe)

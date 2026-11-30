@@ -9,7 +9,12 @@ using Windows.Graphics.Capture;
 
 namespace Vrm;
 
-internal sealed class DisplayUnavailableException(string message) : Exception(message);
+internal sealed class DisplayUnavailableException : Exception
+{
+    public DisplayUnavailableException(string message) : base(message) { }
+    public DisplayUnavailableException(int removalReason, Exception? operation)
+        : base($"D3D11 device removed (0x{removalReason:X8}).", operation) => HResult = removalReason;
+}
 
 internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> readPerformanceSettings,
     int workspaceHostPid) : IDisposable
@@ -35,14 +40,14 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
 
     public void Run(nint window, Size size, string display, IReadOnlyList<PaneLayout> layouts, int seconds,
         CancellationToken stop, bool tracked, SplitPointer? pointer, Func<bool> fpsVisible, Func<string?> cameraHideHint,
-        Func<float[]?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent)
+        Func<float[]?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent,
+        Func<IDXGIAdapter1, (ID3D11Device, ID3D11DeviceContext)>? createDevice = null)
     {
         if (!GraphicsCaptureSession.IsSupported())
             throw new InvalidOperationException("Windows Graphics Capture is unavailable.");
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
         using var adapter = FindOutputAdapter(factory, display);
-        D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
-            [FeatureLevel.Level_11_0], out ID3D11Device device, out ID3D11DeviceContext context).CheckError();
+        var (device, context) = (createDevice ?? CreateDevice)(adapter);
         using var ownedDevice = device;
         using var ownedContext = context;
         try
@@ -50,12 +55,24 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             RenderFrames(window, size, display, layouts, seconds, stop, tracked, pointer, fpsVisible, cameraHideHint,
                 readPose, trackerEnded, displayChanged, firstPresent, factory, device, context, adapter);
         }
+        catch (Exception error) when (error is not DisplayUnavailableException)
+        {
+            CheckDevice(device, error);
+            throw;
+        }
         finally
         {
             // D3D11 defers destruction. Release the old flip-model swap chain before creating another for this HWND.
             context.ClearState();
             context.Flush();
         }
+    }
+
+    private static (ID3D11Device, ID3D11DeviceContext) CreateDevice(IDXGIAdapter1 adapter)
+    {
+        D3D11.D3D11CreateDevice(adapter, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+            [FeatureLevel.Level_11_0], out ID3D11Device device, out ID3D11DeviceContext context).CheckError();
+        return (device, context);
     }
 
     private void RenderFrames(nint window, Size size, string display, IReadOnlyList<PaneLayout> layouts, int seconds,
@@ -304,7 +321,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     // The DXGI factory can go stale on an HDR change even when display bounds stay the same.
                     if (!factory.IsCurrent)
                         throw new DisplayUnavailableException("The DXGI display configuration changed.");
-                    device.DeviceRemovedReason.CheckError();
+                    CheckDevice(device);
                     nextDisplayCheck = nowElapsed + TimeSpan.FromMilliseconds(250);
                 }
                 if (!started && nowElapsed.TotalSeconds >= 5)
@@ -645,6 +662,13 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             unchecked((int)0x887A0001) => canRetryInvalidState, // DXGI_ERROR_INVALID_CALL during reconfiguration
             _ => false
         };
+
+    internal static void CheckDevice(ID3D11Device device, Exception? operation = null)
+    {
+        var reason = device.DeviceRemovedReason;
+        if (reason.Failure)
+            throw new DisplayUnavailableException(reason.Code, operation);
+    }
 
     private static void TransformForHide(float[] pose, float[] result, float amount)
     {

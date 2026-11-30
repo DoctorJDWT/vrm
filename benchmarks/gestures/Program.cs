@@ -33,7 +33,7 @@ internal static class Program
         zones.Assign(1, app.Handle);
         if (args is ["--replay", var path])
         {
-            CameraReplay.Run(path, zones, size, () => host.Moves.Count);
+            CameraReplay.Run(path, zones, size, host.Moves);
             return;
         }
         if (args.Length != 0)
@@ -72,6 +72,24 @@ internal static class Program
         Check(zones.GestureScales?[1] == .5f, "A sustained fist failed to shrink the selection");
         Hold(HandPose.Open, 12);
         Check(zones.GestureScales == null, "A sustained open palm failed to restore the selection");
+        Hold(HandPose.Closed, 7);
+        Hold(HandPose.Neutral, 2);
+        Hold(HandPose.Closed, 7);
+        Check(zones.GestureScales == null, "Multiple neutral frames joined two short fists");
+        Hold(HandPose.Point, 10);
+        Hold(HandPose.Closed, 7);
+        Sample(HandPose.Neutral, 150);
+        Sample(HandPose.Closed, 150, 180);
+        Hold(HandPose.Closed, 6);
+        Check(zones.GestureScales == null, "Late reacquisition joined two short fists");
+        Hold(HandPose.Point, 10);
+        Hold(HandPose.Closed, 7);
+        Sample(HandPose.Neutral, 150);
+        Hold(HandPose.Closed, 5);
+        Check(zones.GestureScales == null, "Neutral time was counted as resize dwell");
+        Hold(HandPose.Closed, 2);
+        Check(zones.GestureScales?[1] == .5f, "One uncertain frame prevented a held fist from shrinking the app");
+        Hold(HandPose.Open, 12);
         DragAndRelease();
         Check(host.Moves.SequenceEqual([(2, app.Handle)]), "Drop must send exactly one move to the last held zone");
 

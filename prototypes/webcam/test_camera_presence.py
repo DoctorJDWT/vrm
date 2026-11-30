@@ -54,6 +54,30 @@ class CameraPresenceTests(unittest.TestCase):
 
 
 class CameraReconnectTests(unittest.TestCase):
+    def test_workspace_starts_at_neutral_and_recovers_from_cold_open_and_malformed_frames(self):
+        malformed, healthy = Mock(), Mock()
+        malformed.read.return_value = True, np.empty((0, 0, 3), np.uint8)
+        frame = np.zeros((480, 640, 3), np.uint8)
+        with (patch("preview.CameraCapture", side_effect=[TimeoutError("open"), malformed, healthy]) as devices,
+              patch("preview.cv2.FaceDetectorYN.create") as detector, patch("preview.threading.Thread.start")):
+            tracker = HeadTracker(3, "unused", False, Mock(), wait_for_camera=True)
+            self.assertIn("Connecting", tracker.latest[1])
+            devices.assert_not_called()
+            tracker.stop.wait = Mock(return_value=False)
+            detector.return_value.detect.return_value = None, None
+
+            def valid_frame():
+                tracker.stop.set()
+                return True, frame
+
+            healthy.read.side_effect = valid_frame
+            tracker.track()
+            self.assertEqual(devices.call_args_list, [call(3, tracker.stop)] * 3)
+            tracker.hands.offer.assert_called_once_with(frame)
+            self.assertEqual(tracker.frames, 1)
+            malformed.release.assert_called_once()
+            healthy.release.assert_called_once()
+
     def make_tracker(self, devices):
         capture = self.enterContext(patch("preview.CameraCapture", side_effect=devices))
         detector = self.enterContext(patch("preview.cv2.FaceDetectorYN.create"))

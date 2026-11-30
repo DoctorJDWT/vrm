@@ -277,6 +277,9 @@ class HandLandmarks:
 
 class HandWorker:
     """Share the existing webcam stream and keep inference off the face-tracking thread."""
+    INITIAL_RETRY = 1.
+    MAX_RETRY = 30.
+
     def __init__(self, bridge, mirrored):
         self.bridge, self.mirrored = bridge, mirrored
         self.frame = None
@@ -301,7 +304,8 @@ class HandWorker:
         detector = None
         last = 0.
         seen = 0.
-        failed = False
+        retry_at = 0.
+        retry_delay = self.INITIAL_RETRY
         while not self.stop.is_set():
             self.wake.wait(.25)
             self.wake.clear()
@@ -309,14 +313,15 @@ class HandWorker:
             if sample is None:
                 if detector:
                     detector.reset()
-                if last or failed:
+                if last or retry_at:
                     self.publish(OFF)
-                failed = False
+                retry_at = 0.
+                retry_delay = self.INITIAL_RETRY
                 last = 0.
                 seen = 0.
                 continue
             stamp, frame = sample
-            if stamp == last or failed:
+            if stamp == last or stamp < retry_at:
                 continue
             last = stamp
             try:
@@ -326,6 +331,8 @@ class HandWorker:
                     continue
                 if time.monotonic() - stamp < .25:
                     pose = detector.track(frame, self.mirrored)
+                    retry_at = 0.
+                    retry_delay = self.INITIAL_RETRY
                     if pose[0] != LOST:
                         seen = stamp
                     elif stamp - seen < .24:
@@ -337,7 +344,9 @@ class HandWorker:
                 print(f"Hand tracking unavailable: {error}", file=sys.stderr, flush=True)
                 self.publish(UNAVAILABLE)
                 detector = None
-                failed = True
+                seen = 0.
+                retry_at = time.monotonic() + retry_delay
+                retry_delay = min(retry_delay * 2, self.MAX_RETRY)
 
     def publish(self, status, gesture=LOST, x=0., y=0., side=UNKNOWN_HAND, aim=None, *, stamp=0.):
         if not self.stop.is_set():

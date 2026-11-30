@@ -32,11 +32,13 @@ TF = "tensorflow/tfjs-models/c731b9ebbd6f4c9e8bf99b0df76bbdbf9c25b07f/hand-pose-
 HEAD = "head-pose-face-detection-female.mp4"
 SECOND_HEAD = "head-pose-face-detection-male.mp4"
 HAND = "asl_hand.25fps.mp4"
+OPEN_PHOTO = "hands.jpg"
 REFERENCE = "asl_hand.full.json"
 ASSETS = {
     HEAD: (INTEL, "e9290821ac0e0a186e8f5cae5e3b56e8062921642d46a5f65f1ca5b311811fc5"),
     SECOND_HEAD: (INTEL, "994ca625f091d1422b93d97a4bd67c4de1e5ed7064c9079a68cd7526c96bfd68"),
     HAND: (TF, "57c10fb1eb76639edf43e9675213dcc495c51851e32a3592cacaa9437be4f37e"),
+    OPEN_PHOTO: (TF, "240c082e80128ff1ca8a83ce645e2ba4d8bc30f0967b7991cf5fa375bab489e1"),
     REFERENCE: (TF, "34f5abb7ff4d35e2ab631760d10d9c12f982596d0a24961445dc020de69d46b4"),
 }
 NAMES = ("lost", "point", "pinch", "closed", "open", "neutral")
@@ -180,11 +182,31 @@ def compare_roll(directory):
             require(detections == [0, 0], f"Spurious face on {name}")
 
 
+def scripted_manipulation(directory):
+    # Splice genuine frames, then translate a held pinch in image space. No pose labels are injected.
+    yield from frames(directory / HAND, 135, 158, 25)
+    yield from frames(directory / HAND, 266, 290, 25)
+    palm = cv2.flip(cv2.imread(str(directory / OPEN_PHOTO)), 1)
+    # Align the palm center and scale to the signing hand at the cut.
+    palm = cv2.warpAffine(palm, np.float32([[1.3, 0, -376], [0, 1.3, 230]]),
+                          (620, 1080), borderMode=cv2.BORDER_REPLICATE)
+    yield from (palm for _ in range(23))
+    yield from frames(directory / HAND, 135, 158, 25)
+    pinch, = frames(directory / HAND, 125, 126, 25)
+    yield from (pinch for _ in range(12))
+    height, width = pinch.shape[:2]
+    for dx in np.linspace(0, .26 * width, 20):
+        yield cv2.warpAffine(pinch, np.float32([[1, 0, dx], [0, 1, 0]]),
+                             (width, height), borderMode=cv2.BORDER_REPLICATE)
+    yield from frames(directory / HAND, 135, 143, 25)
+
+
 def hands_replay(directory, trace_path):
     reference = np.asarray(json.loads((directory / REFERENCE).read_text()))
     require(reference.shape == (325, 21, 3), "Unexpected landmark reference shape")
     stream = []
-    for name, length, fps in [(HEAD, 1615, 12), (HAND, 325, 25)]:
+    for name, length, fps in [(HEAD, 1615, 12), (HAND, 325, 25), ("scripted-manipulation", 133, 25)]:
+        scripted = name == "scripted-manipulation"
         detector = HandLandmarks()
         poses, errors = [], []
         before = len(stream)
@@ -205,7 +227,9 @@ def hands_replay(directory, trace_path):
         def publish(status, gesture, x, y, stamp, side, aim):
             if status == READY:
                 if gesture == POINT:
-                    x, y = map_aim(x, y, None, .70, 16 / 9)
+                    # Fixture calibration places the signing clip's pointing ray over the center app.
+                    calibration = [[1, 0], [0, 1], [.55, 1.12]] if scripted else None
+                    x, y = map_aim(x, y, calibration, .70, 16 / 9)
                 stream.append(f"{name},{index},{fps},{gesture},{x},{y},{side}")
 
         bridge = SimpleNamespace(publish_hand=publish)
@@ -213,7 +237,7 @@ def hands_replay(directory, trace_path):
               patch.object(hand_gestures, "time", SimpleNamespace(monotonic=lambda: now)),
               patch.object(hand_gestures, "HandLandmarks",
                            return_value=SimpleNamespace(track=track, reset=detector.reset)),
-              closing(frames(directory / name, 0, length, fps)) as video):
+              closing(scripted_manipulation(directory) if scripted else frames(directory / name, 0, length, fps)) as video):
             worker = HandWorker(bridge, mirrored=True)
             # One bootstrap tick loads the networks, just as the live worker does.
             ticks = chain([(0.5, None)], ((1 + i / fps, f) for i, f in enumerate(video)))

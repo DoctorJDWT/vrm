@@ -99,7 +99,7 @@ internal sealed class WallpaperWindow(string? title, IDirect3DDevice captureDevi
             Timestamp = frame.SystemRelativeTime;
             return true;
         }
-        catch (Exception error)
+        catch (Exception error) when (device.DeviceRemovedReason.Success)
         {
             Console.Error.WriteLine($"Window capture: {error.Message}");
             Dispose();

@@ -7,7 +7,7 @@ using Vrm;
 
 internal static class Program
 {
-    private sealed class SourceWindow : Form
+    internal sealed class SourceWindow : Form
     {
         protected override bool ShowWithoutActivation => true;
         protected override CreateParams CreateParams
@@ -35,6 +35,13 @@ internal static class Program
             [FeatureLevel.Level_11_0], out ID3D11Device device, out ID3D11DeviceContext context).CheckError();
         using var ownedDevice = device;
         using var ownedContext = context;
+        if (args.FirstOrDefault() == "--monitor-device-removal")
+        {
+            DeviceRemovalChecks.Run(factory, adapter, device, context, args[1..]);
+            return;
+        }
+        DeviceRemovalChecks.Run(factory, adapter, device, context);
+        if (args.SequenceEqual(["--device-removal"])) return;
         using var captureDevice = CaptureInterop.CreateWinRtDevice(device);
         using var capture = new WallpaperWindow(null, captureDevice, device, () => { });
         for (int cycle = 0; cycle < 3; cycle++)

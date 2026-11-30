@@ -128,3 +128,18 @@ For a controlled run through the normal launcher, set `VRM_BENCH_SOURCE_ONLY=1` 
 For a steady-state Monitor mode comparison, set `VRM_BENCH_BORDERLESS_CENTER=1`, `VRM_BENCH_SOURCE_FPS_LIMIT=60` and `VRM_BENCH_OBSERVER_WARMUP=1`. The source cap applies to the windowed test producers, and the observer runs for five seconds before scoring. Set `VRM_PROFILE_SCHEDULING=1` to log CPU time waiting for a DXGI presentation slot and dequeuing and submitting capture copies. Monitor mode defaults to a presentation queue depth of two with six or more virtual monitors on a 150 Hz or faster output. Set `VRM_BENCH_DOUBLE_PRESENT_QUEUE=0` to use one queued present as a control. Set `VRM_BENCH_SIDE_CAPTURE_60=1` or `VRM_BENCH_STAGGER_SIDES=1` separately to compare the two experimental side-capture policies.
 
 Set `VRM_PROFILE_GPU=1` to sample GPU time for the background and pane draws about once per second. Compare black, picture and live wallpaper in separate runs at the same output resolution. Results appear at projector shutdown. Whole-run CPU timing summaries use approximate percentiles with 1% bucket spacing and report the exact longest interval and its elapsed time.
+# D3D11 device removal checks
+
+On a D3D12-capable Windows GPU, run the six-window check from the repository root.
+
+```powershell
+dotnet run --project benchmarks/capture/CaptureChecks.csproj -c Release -- --device-removal
+```
+
+To exercise Monitor mode, start with six distinct virtual source displays already active. Pass the physical output name first, followed by the six virtual source names reported by the session host. The following names are from the November 30 G7 run. Windows can assign different names on another machine.
+
+```powershell
+dotnet run --project benchmarks/capture/CaptureChecks.csproj -c Release -- --monitor-device-removal '\\.\DISPLAY1' '\\.\DISPLAY94' '\\.\DISPLAY97' '\\.\DISPLAY100' '\\.\DISPLAY115' '\\.\DISPLAY118' '\\.\DISPLAY121'
+```
+
+The check briefly displays a 64 × 64 color marker on each virtual desktop. It runs the production monitor capture and composition loop on a process-local D3D11-on-12 device, reads all six colors from the composed window using an independent capture device, and calls `ID3D12Device5.RemoveDevice` on the test renderer. Recovery uses the production native D3D11 device factory. Every pane must return its changed color after the swap chain and capture pools reopen.

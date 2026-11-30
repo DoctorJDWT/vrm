@@ -16,9 +16,12 @@ internal sealed class WindowGestures
     private static readonly TimeSpan GrabHold = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan SelectHold = TimeSpan.FromMilliseconds(320);
     private static readonly TimeSpan ResizeHold = TimeSpan.FromMilliseconds(420);
+    private static readonly TimeSpan ResizeNeutralGrace = TimeSpan.FromMilliseconds(100);
     private Pointer? pointer;
     private HandPose candidate;
     private long candidateSince, lastSample, aimedSince;
+    private long? lastResizeBeforeNeutral;
+    private bool usedResizeGrace;
     private int aimedZone = -1, selectedZone = -1;
     private nint selection, aimedSource;
     private Point aim, grabOffset;
@@ -33,6 +36,8 @@ internal sealed class WindowGestures
         aimedZone = selectedZone = -1;
         selection = aimedSource = 0;
         lastSample = 0;
+        lastResizeBeforeNeutral = null;
+        usedResizeGrace = false;
         candidate = HandPose.Lost;
         holding = resizeApplied = false;
         needsPoint = true;
@@ -46,12 +51,34 @@ internal sealed class WindowGestures
         bool changed = false;
         if (lastSample != 0 && Stopwatch.GetElapsedTime(lastSample, now).TotalSeconds > .3)
             changed = Reset();
+        long previousSample = lastSample;
         lastSample = now;
+        if (lastResizeBeforeNeutral is long beforeNeutral)
+        {
+            // Resume the same shape across one uncertain frame. Exclude the gap from its dwell.
+            if (pose == candidate && Stopwatch.GetElapsedTime(beforeNeutral, now) <= ResizeNeutralGrace)
+                candidateSince += now - beforeNeutral;
+            else
+            {
+                candidate = HandPose.Neutral;
+                candidateSince = previousSample;
+            }
+            lastResizeBeforeNeutral = null;
+        }
+        if (pose == HandPose.Neutral && candidate is (HandPose.Closed or HandPose.Open) &&
+            !usedResizeGrace && !holding && !resizeApplied && selection != 0 &&
+            Stopwatch.GetElapsedTime(candidateSince, previousSample) >= ResizeNeutralGrace)
+        {
+            usedResizeGrace = true;
+            lastResizeBeforeNeutral = previousSample;
+            return changed;
+        }
         if (pose != candidate)
         {
             candidate = pose;
             candidateSince = now;
             resizeApplied = false;
+            usedResizeGrace = false;
         }
         if (selection != 0 && (selectedZone == zones.MainZone || zones.Source(selectedZone) != selection))
         {

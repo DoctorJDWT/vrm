@@ -10,4 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="../../Vrm.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct3D12" Version="3.6.2" />
+  </ItemGroup>
 </Project>

@@ -21,6 +21,20 @@ from preview import NEUTRAL
 
 
 class ProfileTests(unittest.TestCase):
+    def test_locked_preference_retries_then_preserves_original_on_failure(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "preference.json"
+            settings.save("monitor", destination=path)
+            with path.open(encoding="utf-8") as reader:
+                with patch.object(settings.time, "sleep", side_effect=lambda _: reader.close()) as pause:
+                    settings.save("window", destination=path)
+                self.assertGreaterEqual(pause.call_count, 1)
+            with path.open(encoding="utf-8"), patch.object(settings.time, "sleep"):
+                with self.assertRaises(PermissionError):
+                    settings.save("hybrid", destination=path)
+            self.assertEqual(settings.load_preference(path, ""), "window")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_json_orientation_type_is_validated_before_opening_inspector(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "monitors.json"

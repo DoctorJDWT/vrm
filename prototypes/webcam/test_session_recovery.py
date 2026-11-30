@@ -13,6 +13,33 @@ import monitor_settings as settings
 
 
 class SessionRecovery(unittest.TestCase):
+    def test_partial_control_setup_releases_open_handles_and_root(self):
+        root, first_event = Mock(), Mock()
+        with (patch.object(session.tk, "Tk", return_value=root),
+              patch.object(session.win32event, "CreateEvent",
+                           side_effect=[first_event, OSError("event unavailable")])):
+            with self.assertRaisesRegex(OSError, "event unavailable"):
+                session.run_preview({"Center": "DISPLAY1"}, "physical",
+                                    settings=settings.defaults(("Center",)))
+        first_event.Close.assert_called_once_with()
+        root.destroy.assert_called_once_with()
+
+    def test_tracker_start_cleanup_survives_projector_launch_failure(self):
+        tracker = Mock()
+        tracker.poll.return_value = None
+        tracker.stdout.closed = False
+        tracker.wait.side_effect = [session.subprocess.TimeoutExpired("tracker", 5), 0]
+        with TemporaryDirectory() as folder, ExitStack() as mocks:
+            mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+            mocks.enter_context(patch.object(session.subprocess, "Popen",
+                                             side_effect=[tracker, OSError("projector unavailable")]))
+            with self.assertRaisesRegex(OSError, "projector unavailable"):
+                session.run_preview({"Center": "DISPLAY1"}, "physical",
+                                    settings=settings.defaults(("Center",)))
+        tracker.stdout.close.assert_called_once_with()
+        tracker.terminate.assert_called_once_with()
+        tracker.kill.assert_called_once_with()
+
     def test_tutorial_opens_once_after_projector_is_ready(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "monitors.json"
