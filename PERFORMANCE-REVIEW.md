@@ -10,6 +10,8 @@ The six-monitor standard ran on the RTX 5090 and 3840 × 2160, 165 Hz G7 with Le
 
 An independent offscreen Windows Graphics Capture check on the same GPU recreated a source window three times, grew and shrank its swap chain, and verified captured pixel color and size. Closing the source cleared its last texture in each cycle. [Capture regression](benchmarks/capture/Program.cs)
 
+A separate standard run disabled the optional frame-selection tracing and used the final working-tree Release Vrm.dll (`236536ac5382c5613bf0506b512bc83f4f7ce7797c58c2547572a62e6e846d71`). Center minimum/median FPS was 149.6/165.0, 159.6/164.8 and 159.2/163.0. The first round had a clean interval below the 150 floor. The next two passed. Strict 165 Hz delivery was inconclusive throughout. The verifier returned 1, the host restored starting window placements, and a separate display enumeration confirmed the G7 alone at its original 3840 × 2160, 165 Hz with no pending recovery journal. [Standard verification](bin/measurements/fps-standard-20261130-093255/six-verification.log) · [Session log](bin/measurements/fps-standard-20261130-093255/six-host.log)
+
 ## Recurring G7 FPS standard, November 29, 2026 evening
 
 ### Queue depth and Center selection follow-up

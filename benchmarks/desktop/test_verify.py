@@ -107,7 +107,9 @@ class FivePaneVerification(unittest.TestCase):
                                    text, str(repeat)], **kwargs)
 
             for obj, name, value in (
-                (verify.subprocess, "Popen", child), (verify, "show_benchmark", lambda *_: None),
+                # The real window is ready before scoring starts. Our producers
+                # emit their entire synthetic measurement immediately at startup.
+                (verify.subprocess, "Popen", child), (verify, "show_benchmark", lambda process, _: process.wait(timeout=15)),
                 (verify.time, "sleep", lambda *_: None), (verify.win32api, "GetCursorPos", lambda: (0,0)),
                 (verify.win32api, "SetCursorPos", lambda *_: None),
                 (verify.win32gui, "GetForegroundWindow", lambda: 0),
