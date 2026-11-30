@@ -45,6 +45,7 @@ jobs:
   installed-lifecycle:
     needs: package
     runs-on: windows-2025
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

@@ -92,7 +92,8 @@ def build(args, payload, out):
         "true", "--no-restore", "-o", binary, "-p:DebugType=None", "-p:DebugSymbols=false", f"-p:Version={VERSION}")
     helper = binary / "VrmPersistentAdapters.exe"
     run("uv", "run", "--isolated", "--with", "ziglang==0.15.2", "python", "-m", "ziglang", "cc",
-        ROOT / "prototypes/adapter/PersistentAdapters.c", "-O2", "-s", "-lsetupapi", "-lcfgmgr32", "-o", helper)
+        ROOT / "prototypes/adapter/PersistentAdapters.c", "-target", "x86_64-windows-gnu", "-mcpu=baseline",
+        "-O2", "-s", "-lsetupapi", "-lcfgmgr32", "-o", helper)
     driver = binary / "driver"
     driver.mkdir()
     with zipfile.ZipFile(CACHE / "driver.zip") as archive:

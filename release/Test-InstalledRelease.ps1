@@ -66,8 +66,12 @@ try {
     if ($ExerciseAdapters) {
         $helper = Join-Path $app 'bin\VrmPersistentAdapters.exe'
         foreach ($pass in @('provision', 'repeat_provision')) {
-            & $helper provision-center
-            if ($LASTEXITCODE -ne 0) { throw "Native adapter setup returned $LASTEXITCODE on $pass." }
+            $deviceSetup = Start-Process -FilePath $helper -ArgumentList 'provision-center' -PassThru -WindowStyle Hidden
+            if (!$deviceSetup.WaitForExit(180000)) {
+                $deviceSetup.Kill()
+                throw "Native adapter setup exceeded three minutes on $pass."
+            }
+            if ($deviceSetup.ExitCode -ne 0) { throw "Native adapter setup returned $($deviceSetup.ExitCode) on $pass." }
             $deadline = [datetime]::UtcNow.AddSeconds(90)
             do {
                 $devices = @(Get-PnpDevice -PresentOnly -Class Display | Where-Object InstanceId -like 'ROOT\VRMWORKSPACE\*')
@@ -91,6 +95,13 @@ try {
         if ($remaining) { throw "Uninstall left VRM display devices present: $($remaining.InstanceId)." }
         $result.steps.adapter_removal = 'passed'
     }
+} catch {
+    $result.error = $_.Exception.Message
+    if ($ExerciseAdapters) {
+        Get-Content -LiteralPath (Join-Path $env:SystemRoot 'inf\setupapi.dev.log') -Tail 350 -ErrorAction SilentlyContinue |
+            Set-Content -LiteralPath (Join-Path $release 'device-setup.log')
+    }
+    throw
 } finally {
     $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release 'installed-results.json') -Encoding UTF8
 }
