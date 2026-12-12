@@ -14,6 +14,8 @@ def monitor_rounds(path):
         if match := re.match(r"Round (\d+): [45] moving side windows, (center|side) app foreground\.", line):
             rounds.append({"number": int(match[1]), "foreground": "Center" if match[2] == "center" else "Left",
                            "scores": [], "result": "measured"})
+        elif "lacks complete readable markers:" in line and rounds:
+            rounds[-1].setdefault("incomplete_markers", []).append(line)
         elif line.startswith("Inconclusive round:") and rounds:
             rounds[-1]["result"] = "inconclusive"
         elif line.startswith("Strict refresh check:") and rounds:
@@ -41,7 +43,8 @@ def compare(mode, rounds, reference):
             print(f"  150 FPS floor: {current['floor']}; strict refresh: {current['strict']}.")
             if (current.get("strict") == "inconclusive" or prior and prior.get("strict") == "inconclusive"):
                 print("  Observer coverage limits strict loss comparisons. Deltas below are observed counts.")
-        if current["result"] == "inconclusive" or not prior or prior["result"] == "inconclusive":
+        if (current["result"] == "inconclusive" or current.get("incomplete_markers") or not prior
+                or prior["result"] == "inconclusive" or prior.get("incomplete_markers")):
             print("  No qualified matching comparison.")
             continue
         scores = {s["role"]: s for s in current["scores"]}
@@ -55,8 +58,13 @@ def compare(mode, rounds, reference):
             print(f"  {role:9}  {now['median_fps']:6.1f} ({now['median_fps']-old['median_fps']:+5.1f})"
                   f"       {now['min_fps']:6.1f} ({now['min_fps']-old['min_fps']:+5.1f})"
                   f"       {now['skipped_ids']:5d} ({now['skipped_ids']-old['skipped_ids']:+d})")
-    if mode == "six" and all(len(r["scores"]) == 6 and r.get("floor") in ("met", "below")
-                             for r in [*rounds, *reference]) and reference:
+    matched = {(r["number"], r["foreground"]) for r in rounds}
+    prior_matched = {(r["number"], r["foreground"]) for r in reference}
+    if (mode == "six" and rounds and reference and matched == prior_matched
+            and len(matched) == len(rounds) == len(reference)
+            and all(r["result"] == "measured" and not r.get("incomplete_markers") and len(r["scores"]) == 6
+                    and {s["role"] for s in r["scores"]} == set(ROLES)
+                    and r.get("floor") in ("met", "below") for r in [*rounds, *reference])):
         print("Six-monitor summary: median of round medians / worst interval in FPS, previous -> current")
         for role in ROLES:
             def summary(trials):

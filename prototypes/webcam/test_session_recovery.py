@@ -13,6 +13,307 @@ import monitor_settings as settings
 
 
 class SessionRecovery(unittest.TestCase):
+    def test_unchanged_layout_reattaches_once_and_changed_layout_rebuilds(self):
+        devices = {'Center': 'center'}
+        for after, second, expected in [('same', None, None), ('same', 'recover-display', 'recover-display'),
+                                        ('same', session.PreviewStartupError(), 'recover-display'),
+                                        ('changed', None, 'recover-display')]:
+            with self.subTest(after=after, second=second), \
+                 patch.object(session, 'virtual_groups', return_value={'adapter': ['center']}), \
+                 patch.object(settings, 'load', return_value=settings.defaults(('Center',))), \
+                 patch.object(session, 'configure_physical_refresh'), \
+                 patch.object(session, 'configure', return_value=(devices, {})) as configure, \
+                 patch.object(session, 'projection_signature', side_effect=['same', after]), \
+                 patch.object(session, 'run_preview', side_effect=['recover-display', second]) as preview:
+                self.assertEqual(session.run_layout('screen', ['center'], roles=('Center',)), expected)
+                configure.assert_called_once()
+                self.assertEqual(preview.call_count, 2 if after == 'same' else 1)
+                if after == 'same':
+                    self.assertIs(preview.call_args_list[0].args[3], preview.call_args_list[1].args[3])
+
+    def test_screen_power_is_independent_from_system_suspend(self):
+        with ExitStack() as resources:
+            power = session.WorkspacePower(resources)
+            for state, off in ((0, True), (2, False), (0, True), (1, False)):
+                data = session.ctypes.create_string_buffer(session.CONSOLE_DISPLAY_STATE +
+                    (4).to_bytes(4, 'little') + state.to_bytes(4, 'little'))
+                session.gui.SendMessage(power.hwnd, session.con.WM_POWERBROADCAST,
+                                        session.POWER_SETTING_CHANGE, session.ctypes.addressof(data))
+                self.assertEqual(power.screen_off, off)
+                self.assertFalse(power.resumed)
+
+    def test_monitor_off_does_not_exhaust_the_wake_deadline(self):
+        unavailable = session.pywintypes.error(6, 'GetCursorPos', 'Invalid handle')
+        with patch.object(session.api, 'GetCursorPos', side_effect=[unavailable, None, None, None]), \
+             patch.object(session.time, 'monotonic', side_effect=[0, 70, 71, 200, 201, 202]), \
+             patch.object(session, 'virtual_groups', return_value={'v': ['virtual']}), \
+             patch.object(session, 'displays', side_effect=[{'virtual': {}}, {'screen': {}}, {'screen': {}}]), \
+             patch.object(session.win32event, 'WaitForSingleObject', return_value=session.win32event.WAIT_TIMEOUT):
+            self.assertTrue(session.wait_for_stable_displays('screen', None, object()))
+
+    def test_power_broadcast_rebuilds_even_if_projector_has_stopped_responding(self):
+        tracker, child = Mock(), Mock()
+        tracker.poll.return_value = 0
+        child.poll.return_value = None
+        child.wait.side_effect = [session.subprocess.TimeoutExpired("projector", 5), -1]
+        child.kill.side_effect = lambda: setattr(child.poll, "return_value", -1)
+        power_window = session.WorkspacePower
+
+        def suspend_and_resume(resources):
+            power = power_window(resources)
+            def broadcast(event):
+                session.gui.SendMessage(power.hwnd, session.con.WM_POWERBROADCAST, event, 0)
+            broadcast(session.con.PBT_APMRESUMESUSPEND)
+            self.assertFalse(power.resumed)
+            broadcast(session.con.PBT_APMSUSPEND)
+            self.assertTrue(power.suspended)
+            broadcast(session.con.PBT_APMRESUMEAUTOMATIC)
+            self.assertFalse(power.suspended)
+            return power
+
+        with TemporaryDirectory() as folder, ExitStack() as mocks:
+            mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+            mocks.enter_context(patch.object(session, "WorkspacePower", side_effect=suspend_and_resume))
+            mocks.enter_context(patch.object(session.subprocess, "Popen", side_effect=[tracker, child]))
+            mocks.enter_context(patch.object(session.gui, "FindWindow", return_value=0))
+            stable = mocks.enter_context(patch.object(session, "wait_for_stable_displays", return_value=True))
+            result = session.run_preview({"Center": "DISPLAY1"}, "physical", settings=settings.defaults(("Center",)))
+        self.assertEqual(result, "resume-workspace")
+        stable.assert_called_once()
+        child.kill.assert_called_once()
+        tracker.wait.assert_called_once_with(timeout=5)
+
+    def test_wake_wait_accepts_renumbering_after_consecutive_stable_samples(self):
+        missing = {"virtual": {}}
+        moved = {"DISPLAY9": {"Flags": 0}, "virtual": {}}
+        changed = {"DISPLAY9": {"Flags": 1}, "virtual": {}}
+        with patch.object(session.api, "GetCursorPos"), patch.object(session, "virtual_groups", return_value={"v": ["virtual"]}), \
+             patch.object(session.recovery, "monitor_id", return_value="physical-id"), \
+             patch.object(session, "displays", side_effect=[missing, moved, changed, changed]), \
+             patch.object(session.win32event, "WaitForSingleObject", return_value=session.win32event.WAIT_TIMEOUT) as wait:
+            self.assertTrue(session.wait_for_stable_displays("DISPLAY1", "physical-id", object()))
+            self.assertEqual(wait.call_count, 3)
+        with patch.object(session.api, "GetCursorPos", side_effect=session.pywintypes.error(5, "GetCursorPos", "locked")), \
+             patch.object(session.win32event, "WaitForSingleObject", return_value=0):
+            self.assertFalse(session.wait_for_stable_displays("DISPLAY1", "physical-id", object()))
+
+    def test_cursor_snapshot_retries_access_denied_and_returns_real_position(self):
+        denied = session.pywintypes.error(5, "GetCursorPos", "Access is denied.")
+        with patch.object(session.api, "GetCursorPos", side_effect=[denied, (40, 80)]), \
+             patch.object(session.recovery.time, "sleep") as sleep:
+            self.assertEqual(session.recovery.desktop_cursor(), (40, 80))
+            sleep.assert_called_once()
+
+    def test_cursor_snapshot_propagates_other_errors_and_expired_access_denial(self):
+        for code, timeout in ((6, None), (5, 0)):
+            error = session.pywintypes.error(code, "GetCursorPos", "failed")
+            with self.subTest(code=code), patch.object(session.api, "GetCursorPos", side_effect=error), \
+                 patch.object(session.recovery.time, "sleep") as sleep:
+                with self.assertRaises(session.pywintypes.error) as caught:
+                    session.recovery.desktop_cursor(timeout)
+                self.assertIs(caught.exception, error)
+                sleep.assert_not_called()
+
+    def test_managed_adapters_wait_for_registration_and_disconnect_on_session_failure(self):
+        order = []
+        service, ready, stop = Mock(), Mock(), Mock()
+        with ExitStack() as mocks:
+            groups = {"base": ["c"], "side": ["l"]}
+            mocks.enter_context(patch.object(session, "virtual_groups", side_effect=[{}, groups, groups, groups]))
+            mocks.enter_context(patch.object(session.time, "monotonic", side_effect=range(0, 90, 3)))
+            mocks.enter_context(patch.object(session, "persistent_groups", return_value=["side"]))
+            mocks.enter_context(patch.object(session.recovery, "single_head_driver", ExitStack))
+            mocks.enter_context(patch.object(session, "displays", return_value={"physical": {"Flags": 1}}))
+            mocks.enter_context(patch.object(session.api, "EnumDisplaySettings"))
+            mocks.enter_context(patch.object(session.api, "GetCursorPos"))
+            mocks.enter_context(patch.object(session.recovery, "write", side_effect=lambda *_: order.append("save")))
+            mocks.enter_context(patch.object(session.recovery, "restore",
+                                              side_effect=lambda *_, **__: order.append("restore")))
+            mocks.enter_context(patch.object(session, "open_adapter_service", return_value=service))
+            start = mocks.enter_context(patch.object(session.win32service, "StartService"))
+            wait = mocks.enter_context(patch.object(session, "wait_adapter_service"))
+            mocks.enter_context(patch.object(session.win32event, "CreateEvent", side_effect=[ready, stop]))
+            mocks.enter_context(patch.object(session.win32event, "SetEvent",
+                                              side_effect=lambda _: order.append("disconnect")))
+            with self.assertRaisesRegex(RuntimeError, "projector failed"), session.connected_adapters(legacy=True, roles=("Center", "Left")):
+                order.append("run")
+                raise RuntimeError("projector failed")
+        self.assertEqual(order, ["save", "save", "run", "disconnect", "restore"])
+        self.assertEqual(start.call_args.args[0], service)
+        self.assertEqual(start.call_args.args[1][-2:], ["legacy", "5"])
+        self.assertEqual([args.args for args in wait.call_args_list], [(service, ready), (service,)])
+
+    def test_installed_adapter_service_opens_without_elevation(self):
+        from win32com.shell import shell
+        with ExitStack() as mocks:
+            manager = mocks.enter_context(patch.object(session.win32service, "OpenSCManager"))
+            service = mocks.enter_context(patch.object(session.win32service, "OpenService"))
+            close = mocks.enter_context(patch.object(session.win32service, "CloseServiceHandle"))
+            elevate = mocks.enter_context(patch.object(shell, "ShellExecuteEx"))
+            for legacy in (True, False):
+                with ExitStack() as handles:
+                    self.assertIs(session.open_adapter_service(handles, legacy), service.return_value)
+            self.assertEqual(close.call_count, 4)
+            service.assert_called_with(manager.return_value, "VrmDisplayAdapters",
+                session.win32service.SERVICE_START | session.win32service.SERVICE_QUERY_STATUS)
+            elevate.assert_not_called()
+
+    def test_driver_count_restored_after_failed_launch_preserving_other_edits(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "vdd_settings.xml"
+            original = b"<vdd_settings><monitors><count>12</count></monitors><gpu>A</gpu></vdd_settings>"
+            path.write_bytes(original)
+            with self.assertRaises(ValueError), session.recovery.single_head_driver(path, Path(folder) / "count"):
+                active = path.read_bytes()
+                self.assertIn(b"<count>1 </count>", active)
+                path.write_bytes(active.replace(b"<gpu>A", b"<gpu>B"))
+                raise ValueError()
+            self.assertEqual(path.read_bytes(), original.replace(b"<gpu>A", b"<gpu>B"))
+
+    def test_sparse_profile_selects_only_its_adapter_slots(self):
+        profile = settings.defaults(("Center", "Left", "Right", "Monitor 5", "Monitor 9"))
+        profile["Left"]["enabled"] = False
+        roles = session.active_roles(profile, len(settings.ALL_ROLES))
+        self.assertEqual([session.ROLE_SLOTS[role] for role in roles], [2, 1, 4, 8])
+
+    def test_recommends_only_higher_rates_supported_by_both_displays(self):
+        physical = SimpleNamespace(PelsWidth=2160, PelsHeight=3840, DisplayOrientation=1, DisplayFrequency=120)
+        center = dict(width=1920, height=1080)
+        modes = {"physical": {(3840, 2160): {120, 144, 165, 240}},
+                 "center": {(1920, 1080): {120, 144, 240}}}
+        with patch.object(session, "available_modes", side_effect=modes.__getitem__):
+            self.assertEqual(session.higher_physical_refresh("physical", physical, "center", center), 144)
+            self.assertIsNone(session.higher_physical_refresh("physical", physical, "center",
+                                                             dict(center, refresh_hz=120)))
+
+    def test_first_run_high_refresh_choices_are_saved_before_applying(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted), TemporaryDirectory() as folder, ExitStack() as mocks:
+                path = Path(folder) / "monitors.json"
+                mocks.enter_context(patch.object(settings, "PATH", path))
+                physical = SimpleNamespace(DisplayFrequency=120)
+                desired = SimpleNamespace(DisplayFrequency=120)
+                observed = SimpleNamespace(DisplayFrequency=165)
+                mocks.enter_context(patch.object(session.api, "EnumDisplaySettings",
+                                                 side_effect=[physical, desired, observed]))
+                mocks.enter_context(patch.object(session, "higher_physical_refresh", return_value=165))
+                offer = mocks.enter_context(patch.object(session, "offer_high_refresh", return_value=accepted))
+
+                def change(output, mode, flags):
+                    self.assertEqual(mode.DisplayFrequency, 165)
+                    if flags == session.con.CDS_UPDATEREGISTRY:
+                        self.assertIs(settings.load_preference(path.with_name("high-refresh.json"), {}).get("enabled"),
+                                      True)
+                    return 0
+
+                configure = mocks.enter_context(patch.object(session.api, "ChangeDisplaySettingsEx", side_effect=change))
+                self.assertIsNone(session.configure_physical_refresh("physical", "center", {}))
+                self.assertIs(settings.load_preference(path.with_name("high-refresh.json"), {}).get("enabled"), accepted)
+                offer.assert_called_once_with(physical, 165)
+                self.assertEqual([call.args[2] for call in configure.call_args_list],
+                                 [session.con.CDS_TEST, session.con.CDS_UPDATEREGISTRY]
+                                 if accepted else [session.con.CDS_TEST])
+
+    def test_declined_high_refresh_is_skipped_on_later_launches(self):
+        with TemporaryDirectory() as folder, patch.object(settings, "PATH", Path(folder) / "monitors.json"):
+            settings.save({"enabled": False}, destination=settings.PATH.with_name("high-refresh.json"))
+            with patch.object(session.api, "EnumDisplaySettings") as enum:
+                self.assertIsNone(session.configure_physical_refresh("physical", "center", {}))
+                enum.assert_not_called()
+
+    def test_rejected_high_refresh_replays_original_mode(self):
+        physical = SimpleNamespace(DisplayFrequency=120)
+        candidate = SimpleNamespace(DisplayFrequency=120)
+        with patch.object(settings, "load_preference", return_value={"enabled": True}), \
+                patch.object(session, "higher_physical_refresh", return_value=165), \
+                patch.object(session.api, "EnumDisplaySettings", side_effect=[physical, candidate, physical, physical]), \
+                patch.object(session.api, "ChangeDisplaySettingsEx", side_effect=[0, 1, 0]) as change:
+            self.assertEqual(session.configure_physical_refresh("physical", "center", {}),
+                             "Windows declined the requested 165 Hz physical refresh rate.")
+            self.assertEqual(change.call_args.args, ("physical", physical, session.con.CDS_UPDATEREGISTRY))
+
+    def test_early_controls_exit_stops_projector_before_waiting_for_exit(self):
+        tracker = Mock()
+        tracker.poll.return_value = 0
+        child = Mock()
+        child.poll.return_value = None
+
+        def wait(timeout=None):
+            if child.poll() is None:
+                self.assertEqual(timeout, 5, "A live renderer must only receive a bounded wait")
+                raise session.subprocess.TimeoutExpired("projector", timeout)
+            return child.poll()
+
+        child.wait.side_effect = wait
+        child.kill.side_effect = lambda: setattr(child.poll, "return_value", 0xffffffff)
+        with TemporaryDirectory() as folder, ExitStack() as mocks:
+            mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+            mocks.enter_context(patch.object(session.subprocess, "Popen", side_effect=[tracker, child]))
+            mocks.enter_context(patch.object(session.tk.Tk, "mainloop"))
+            mocks.enter_context(patch.object(session.gui, "FindWindow", return_value=0))
+            result = session.run_preview({"Center": "DISPLAY1"}, "physical",
+                                         settings=settings.defaults(("Center",)))
+            self.assertIsNone(result)
+        child.terminate.assert_called_once_with()
+        child.kill.assert_called_once_with()
+        tracker.wait.assert_called_once_with(timeout=5)
+
+    def test_projector_shutdown_kills_a_child_that_ignores_close(self):
+        child, close = Mock(), Mock()
+        child.poll.return_value = None
+        child.wait.side_effect = [session.subprocess.TimeoutExpired("projector", 5), 0]
+        session._stop_projector(child, close)
+        close.assert_called_once_with()
+        self.assertEqual(child.wait.call_args_list[0].kwargs, {"timeout": 5})
+        child.kill.assert_called_once_with()
+        self.assertEqual(child.wait.call_count, 2)
+
+    def test_display_recovery_exit_restarts_only_when_workspace_is_still_requested(self):
+        for stopping in (False, True):
+            with self.subTest(stopping=stopping), TemporaryDirectory() as folder, ExitStack() as mocks:
+                stop = session.win32event.CreateEvent(None, True, stopping, None)
+                mocks.callback(stop.Close)
+                tracker, child = Mock(), Mock()
+                tracker.poll.return_value = 0
+                child.poll.return_value = child.wait.return_value = session.PROJECTOR_RESTART_EXIT_CODE
+                mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+                mocks.enter_context(patch.object(session.subprocess, "Popen", side_effect=[tracker, child]))
+                mocks.enter_context(patch.object(session.gui, "FindWindow", return_value=0))
+                stable = mocks.enter_context(patch.object(session, "wait_for_stable_displays", return_value=True))
+                result = session.run_preview({"Center": "DISPLAY1"}, "physical",
+                                             settings=settings.defaults(("Center",)), stop_event=stop)
+                self.assertEqual(stable.call_count, int(not stopping))
+                self.assertEqual(result, None if stopping else "recover-display")
+                tracker.wait.assert_called_once_with(timeout=5)
+
+    def test_layout_checks_all_extra_outputs_before_detaching_with_one_scan(self):
+        panes = settings.defaults(("Center",))
+        for extra in (("spare1", "spare2"), ("spare1", "foreign"), ()):
+            with self.subTest(extra=extra), ExitStack() as mocks:
+                mocks.enter_context(patch.object(settings, "load_preference", return_value={}))
+                mocks.enter_context(patch.object(session.api, "EnumDisplaySettings",
+                                                 side_effect=lambda *_: SimpleNamespace(DisplayFrequency=60)))
+                mocks.enter_context(patch.object(session, "available_modes", return_value={
+                    (panes["Center"]["width"], panes["Center"]["height"]): (60,)}))
+                mocks.enter_context(patch.object(session, "displays", return_value={
+                    name: {} for name in ("physical", "center", *extra)}))
+                scan = mocks.enter_context(patch.object(session, "virtual_groups", return_value={
+                    "adapter": ["center", "spare1", "spare2"]}))
+                detach = mocks.enter_context(patch.object(session, "detach"))
+                stage = mocks.enter_context(patch.object(session, "stage"))
+                commit = mocks.enter_context(patch.object(session, "commit"))
+                if "foreign" in extra:
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected physical output"):
+                        session.apply_layout("physical", {"Center": "center"}, panes)
+                    detach.assert_not_called()
+                    stage.assert_not_called()
+                    commit.assert_not_called()
+                else:
+                    session.apply_layout("physical", {"Center": "center"}, panes)
+                    self.assertEqual([call.args[0] for call in detach.call_args_list], list(extra))
+                    commit.assert_called_once_with()
+                self.assertEqual(scan.call_count, bool(extra))
+
     def test_partial_control_setup_releases_open_handles_and_root(self):
         root, first_event = Mock(), Mock()
         with (patch.object(session.tk, "Tk", return_value=root),
@@ -258,6 +559,7 @@ class SessionRecovery(unittest.TestCase):
     def test_monitor_count_changes_require_confirmation_in_layout_editor(self):
         for label, count, accepted in (
                 ("Add monitor", 3, False), ("Add monitor", 3, True),
+                ("Duplicate monitor", 3, False), ("Duplicate monitor", 3, True),
                 ("Remove Left", 4, False), ("Remove Left", 4, True),
                 ("Remove Monitor 4", 5, True)):
             with self.subTest(label=label, accepted=accepted), TemporaryDirectory() as temp, ExitStack() as mocks:
@@ -287,9 +589,14 @@ class SessionRecovery(unittest.TestCase):
                 pose = Mock()
                 mocks.enter_context(patch.object(session.subprocess, "Popen", side_effect=[pose, child]))
 
-                def edit(*args, add_monitor, remove_monitor, **kwargs):
+                def edit(*args, add_monitor, remove_monitor, duplicate_monitor, **kwargs):
                     if label == "Add monitor":
                         add_monitor(editor_panel)
+                    elif label == "Duplicate monitor":
+                        from preview import NEUTRAL
+                        draft = {r: dict(pane) for r, pane in args[1].items()}
+                        draft["Left"].update(scale=126, width=2560, height=1440, refresh_hz=120, curvature=15)
+                        duplicate_monitor(editor_panel, draft, "Left", .70, NEUTRAL)
                     else:
                         remove_monitor(editor_panel, label.removeprefix("Remove "))
                     child.poll.return_value = 0
@@ -308,7 +615,7 @@ class SessionRecovery(unittest.TestCase):
                 requested = session.run_preview(devices, "physical",
                                                 settings=settings.defaults(devices), capacity=5)
                 message = editor_panel.prompt.call_args.args[1]
-                self.assertIn("Apply your layout first", message)
+                self.assertIn("Apply the current layout" if label == "Duplicate monitor" else "Apply your layout first", message)
                 if label == "Add monitor":
                     self.assertIn("could lower frame rates", message)
                 self.assertEqual(editor_panel.prompt.call_args.kwargs["confirm"], label)
@@ -318,6 +625,16 @@ class SessionRecovery(unittest.TestCase):
                     candidate = settings.defaults(devices)
                     if label == "Add monitor":
                         candidate.update(settings.defaults(("Monitor 4",)))
+                    elif label == "Duplicate monitor":
+                        candidate, reopen = requested
+                        self.assertEqual(reopen, "Monitor 4")
+                        source, copy = candidate["Left"], candidate[reopen]
+                        self.assertEqual(source["scale"], 126)
+                        self.assertEqual(copy["frame_basis"], "Left")
+                        self.assertNotEqual(copy["x"], source["x"])
+                        for key in ("scale", "width", "height", "refresh_hz", "curvature"):
+                            self.assertEqual(source[key], copy[key])
+                        continue
                     else:
                         candidate[label.removeprefix("Remove ")]["enabled"] = False
                     self.assertEqual(requested, (candidate, "editor"))
@@ -416,11 +733,10 @@ class SessionRecovery(unittest.TestCase):
                 run = mocks.enter_context(patch.object(session,"run_layout"))
                 restore = mocks.enter_context(patch.object(session.recovery,"restore"))
                 mocks.enter_context(patch.object(session.recovery, "write"))
-                mocks.enter_context(patch.object(session.recovery, "finish"))
                 session.session()
                 elevated.assert_not_called()
-                run.assert_called_once_with("physical", ["c0","l0","r0"], False, None)
-                restore.assert_called_once_with(session, [])
+                run.assert_called_once_with("physical", ["c0","l0","r0"], False, None, roles=None, pending=None, notice=None)
+                restore.assert_called_once_with(session, [], retain_record=False)
 
     def test_relaunch_requires_one_physical_output_and_disallows_a_virtual_primary(self):
         groups = {"base": ["virtual"]}

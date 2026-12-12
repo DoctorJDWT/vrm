@@ -5,14 +5,15 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
+import cv2
 import numpy as np
 import win32api
 import win32con
 import win32event
 
-from camera_capture import CameraCapture
+from camera_capture import CameraCapture, camera_worker
 
 
 def stalled_open(connection, index):
@@ -48,6 +49,25 @@ def abandoned_host(marker):
 
 
 class CameraProcessTests(unittest.TestCase):
+    def test_only_changed_format_properties_renegotiate_the_capture_graph(self):
+        camera = Mock()
+        camera.get.side_effect = [cv2.VideoWriter_fourcc(*"MJPG"), 640, 480, 15]
+        camera.isOpened.return_value = True
+        pipe = MagicMock()
+        pipe.recv.side_effect = [True, False]
+        with patch("camera_capture.cv2.VideoCapture", return_value=camera):
+            camera_worker(pipe, 3)
+        camera.set.assert_called_once_with(cv2.CAP_PROP_FPS, 30)
+        camera.release.assert_called_once()
+        self.assertIs(pipe.send.call_args.args[0], True)
+
+    def test_open_progress_renews_stall_timeout_with_a_fixed_total_budget(self):
+        capture = CameraCapture.__new__(CameraCapture)
+        capture._receive = Mock(side_effect=[None, None, True])
+        with patch("camera_capture.time.monotonic", side_effect=[0., 0., 7., 14.]):
+            self.assertTrue(capture._wait_for_open())
+        self.assertEqual([c.args[0] for c in capture._receive.call_args_list], [12., 9., 2.])
+
     def test_open_timeout_and_shutdown_during_blocked_read(self):
         stop = threading.Event()
         with patch("camera_capture.camera_worker", stalled_open), patch.object(CameraCapture, "OPEN_TIMEOUT", .2):

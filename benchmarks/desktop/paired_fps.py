@@ -25,7 +25,7 @@ def read_arm(folder, expected, profile):
     if len(rounds) != 1 or rounds[0]["number"] != 1 or rounds[0]["foreground"] != "Left":
         raise RuntimeError(f"Expected one Left-focused round. See {path}")
     trial = rounds[0]
-    trial["incomplete_markers"] = re.findall(r"^Paired comparison lacks complete readable markers: (.+)\.$", log, re.M)
+    trial["incomplete_markers"] = re.findall(r"^(?:Paired comparison|Measurement) lacks complete readable markers: (.+)\.$", log, re.M)
     latency = re.search(r"^Source Present call to desktop update: p50 ([\d.]+) ms, p95 ([\d.]+) ms", log, re.M)
     if latency:
         trial["latency_p50_ms"], trial["latency_p95_ms"] = map(float, latency.groups())
@@ -36,10 +36,12 @@ def metrics(trial):
     if trial["result"] != "measured" or trial.get("incomplete_markers") or trial.get("floor") not in ("met", "below"):
         return {}
     scores = {s["role"]: s for s in trial["scores"]}
-    if scores.keys() != set(ROLES):
+    if len(trial["scores"]) != len(ROLES) or scores.keys() != set(ROLES):
         return {}
     result = {f"{role} median FPS": scores[role]["median_fps"] for role in ROLES}
     result["Center minimum FPS"] = scores["Center"]["min_fps"]
+    result["Center longest output gap (ms)"] = scores["Center"]["longest_gap_ms"]
+    result["Worst side output gap (ms)"] = max(scores[role]["longest_gap_ms"] for role in ROLES[1:])
     for key in ("latency_p50_ms", "latency_p95_ms"):
         if key in trial:
             result[key] = trial[key]
@@ -104,11 +106,14 @@ def run_pairs(folder, baseline, candidate, count, profile, env, measure, describ
             leg_env = {**env, "VRM_BENCH_PAIRED_PROJECTOR": str(builds[arm]), "VRM_BENCH_PAIRED_ROUND": "1",
                        "VRM_PROFILE_CENTER_SELECTION": "1" if profile else "0"}
             code = measure("six", leg, leg_env)
+            if describe_setup() != setup:
+                raise RuntimeError("Workstation setup changed during paired measurement.")
             trial = read_arm(leg, {**identities[arm], **producer}, profile)
             trial["exit_code"] = code
             pair[arm] = trial
             save()
-            status = max(status, code)
+            # A Center floor pass alone does not qualify a six-pane comparison.
+            status = max(status, code, int(not bool(metrics(trial))))
     report_pairs(pairs)
     return status
 

@@ -25,6 +25,15 @@ def trial_log(hashes, median=159, invalid=False):
 
 
 class PairedRuns(unittest.TestCase):
+    def test_duplicate_role_is_not_a_complete_measurement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "six-verification.log").write_text(trial_log({}))
+            trial = paired_fps.read_arm(root, {}, False)
+            self.assertTrue(paired_fps.metrics(trial))
+            trial["scores"].append(dict(trial["scores"][0]))
+            self.assertEqual(paired_fps.metrics(trial), {})
+
     def test_alternates_builds_validates_artifacts_and_scores_paired_differences(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -52,9 +61,22 @@ class PairedRuns(unittest.TestCase):
                 self.assertEqual(paired_fps.run_pairs(root, a, b, 2, True, {}, measure, dict), 0)
             self.assertEqual(seen, [a, b, b, a])
             self.assertIn("Center median FPS: n=2, median +2.00, range [+2.00, +2.00], SD 0.00", report.getvalue())
+            self.assertIn("Center longest output gap (ms): 20.00 -> 20.00", report.getvalue())
+            self.assertIn("Worst side output gap (ms): 18.00 -> 18.00", report.getvalue())
             data = json.loads((root / "pairs.json").read_text())
             first = data["pairs"][0]["candidate"]
             self.assertEqual((first["latency_p50_ms"], first["latency_p95_ms"], first["strict"]), (41.85, 48.33, "inconclusive"))
+            invalid_run = root / "invalid-run"
+            invalid_run.mkdir()
+            (invalid_run / "setup.json").write_text("{}")
+            def unreadable_measure(mode, output, env):
+                code = measure(mode, output, env)
+                with (output / "six-verification.log").open("a") as log:
+                    log.write("\nPaired comparison lacks complete readable markers: Side 2.\n")
+                return code
+            with patch.object(paired_fps, "PRODUCER", producer), redirect_stdout(io.StringIO()) as report:
+                self.assertEqual(paired_fps.run_pairs(invalid_run, a, b, 1, True, {}, unreadable_measure, dict), 1)
+            self.assertIn("Excluded from paired deltas", report.getvalue())
 
     def test_rejects_stale_binary_and_excludes_unreadable_side(self):
         with tempfile.TemporaryDirectory() as temp:

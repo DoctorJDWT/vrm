@@ -82,7 +82,7 @@ def frames(path, start, stop, fps):
 def head_replay(directory):
     # Interrupted initial calibration, lateral tilts, second absence, and return.
     # The face-free frames are from the hand clip, presented at this replay's 12 Hz.
-    sections = [(HEAD, 137, 144), (HAND, 0, 48), (HEAD, 0, 320), (HAND, 0, 48), (HEAD, 320, 352)]
+    sections = [(HEAD, 137, 144), (HAND, 0, 48), (HEAD, 0, 320), (HAND, 0, 132), (HEAD, 320, 352)]
     traces = []
     now = 1.
 
@@ -124,7 +124,8 @@ def head_replay(directory):
     require(result["initial_detections"] == 7, "Invalid interrupted calibration setup")
     require(left > .025 and right < -.025, "Signed tilt response missing")
     require(all(row[2] != AWAY for row in motion[6:]), "Visible tilted face triggered an away transition")
-    require(hold == 5 and away == 36 and present == 6 and returned[0][1] == "Tracking",
+    require(all(row[2] != AWAY for row in interrupted), "Brief face loss triggered auto-hide")
+    require(hold == 5 and away == 120 and present == 6 and returned[0][1] == "Tracking",
             "Unexpected loss/reacquisition timing")
     require(tracking == 10, "Interrupted calibration reused samples from before face loss")
 
