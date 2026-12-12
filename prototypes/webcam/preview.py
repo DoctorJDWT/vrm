@@ -1,9 +1,11 @@
 """Camera-tracked desktop VR proof using sample panels."""
 
 import argparse
+import errno
 from functools import lru_cache
 import math
 from pathlib import Path
+import sys
 import threading
 import time
 
@@ -55,6 +57,7 @@ class FaceSampler:
         self.detector = detector
         self.orientation = 0
         self.last_seen = None
+        self.rotated = np.empty((240, 320, 3), dtype=np.uint8)
 
     def sample(self, frame, now):
         recent = self.last_seen is not None and now - self.last_seen <= .45
@@ -63,7 +66,7 @@ class FaceSampler:
         transform = None
         if self.orientation:
             transform = self.turns[self.orientation - 1]
-            frame = cv2.warpAffine(frame, transform, (320, 240))
+            frame = cv2.warpAffine(frame, transform, (320, 240), dst=self.rotated)
         _, faces = self.detector.detect(frame)
         if faces is None or len(faces) == 0:
             if recent:
@@ -72,22 +75,40 @@ class FaceSampler:
         self.last_seen = now
         face = max(faces, key=lambda candidate: candidate[2] * candidate[3])
         eye = (face[4:6] + face[6:8]) * .5
+        mouth = (face[10:12] + face[12:14]) * .5
+        # Turning left or right narrows the detection box even at a fixed distance.
+        # The eye-to-mouth span is less sensitive to yaw and stays invariant under roll.
+        span = max(4., float(np.linalg.norm(eye - mouth)))
         if transform is not None:
             inverse = cv2.invertAffineTransform(transform)
             eye = inverse[:, :2] @ eye + inverse[:, 2]
-        return np.array([*eye, max(12, face[2])])
+        return np.array([*eye, span])
+
+
+def eye_translation(sample, neutral_face, mirrored):
+    # Back-project both eye midpoints from the 320x240 detector image at their
+    # own distances. Pixel offsets alone change on a straight lean whenever
+    # the calibrated eyes are above, below, or to one side of the lens.
+    depth = np.clip(NEUTRAL[2] * neutral_face[2] / sample[2], .50, 1.20)
+    center = (159.5, 119.5)
+    xy = ((sample[:2] - center) * depth - (neutral_face[:2] - center) * NEUTRAL[2]) / 240
+    xy[0] *= 1 if mirrored else -1
+    return np.array([np.clip(xy[0], -.26, .26), np.clip(xy[1], -.18, .18), depth])
 
 
 class HeadTracker:
-    def __init__(self, camera_index, model, mirrored, hands=None, *, wait_for_camera=False):
+    def __init__(self, camera_index, model, mirrored, hands=None, *, wait_for_camera=False, start_idle=False):
         self.camera_index = camera_index
         self.mirrored = mirrored
         self.hands = hands
+        self.camera_mode = "idle" if start_idle else "tracking"
+        self.mode_changed = threading.Condition()
         self.stop = threading.Event()
         self.recenter = threading.Event()
         self.pose_changed = win32event.CreateEvent(None, False, False, None)
         self.latest = (NEUTRAL, "Looking for a face")
         self.presence = CameraPresence()
+        self.tracked_at = 0.0
         self.frames = 0
         self.detections = 0
         self.worker = threading.Thread(target=self.track, daemon=True)
@@ -106,23 +127,48 @@ class HeadTracker:
             raise
 
     def _open_camera(self):
+        started = time.monotonic()
         camera = CameraCapture(self.camera_index, self.stop)
         if camera.opened:
+            print(f"Camera {self.camera_index} opened in {time.monotonic() - started:.2f}s.",
+                  file=sys.stderr, flush=True)
             return camera
         camera.release()
         return None
+
+    def set_camera_mode(self, mode):
+        with self.mode_changed:
+            if self.camera_mode != mode:
+                self.camera_mode = mode
+                self.mode_changed.notify_all()
 
     def _frames(self):
         failures = 0
         retry_delay = .25
         while not self.stop.is_set():
+            if self.camera_mode == "idle":
+                if self.camera is not None:
+                    self.camera.release()
+                    self.camera = None
+                if self.hands is not None:
+                    self.hands.clear_frame()
+                self.latest = (self.latest[0], "Camera paused")
+                self.presence.update(None, time.monotonic())
+                failures, retry_delay = 0, .25
+                with self.mode_changed:
+                    self.mode_changed.wait_for(lambda: self.camera_mode != "idle" or self.stop.is_set())
+                continue
             if self.camera is None:
                 if self.stop.wait(retry_delay):
                     break
+                if self.camera_mode == "idle":
+                    continue
                 retry_delay = min(4., retry_delay * 2)
                 try:
                     self.camera = self._open_camera()
-                except (cv2.error, OSError):
+                except (cv2.error, OSError) as error:
+                    if not self.stop.is_set():
+                        print(f"Camera {self.camera_index} open failed: {error}", file=sys.stderr, flush=True)
                     continue
                 if self.camera is None:
                     continue
@@ -142,6 +188,9 @@ class HeadTracker:
                 failures = 0
                 retry_delay = .25
                 yield frame
+                if self.camera_mode == "presence":
+                    with self.mode_changed:
+                        self.mode_changed.wait_for(lambda: self.camera_mode != "presence" or self.stop.is_set(), .15)
                 continue
             failures += 1
             self.presence.update(None, time.monotonic())
@@ -163,7 +212,9 @@ class HeadTracker:
         smoother = OrbitSmoother()
         eye = smoother.published
         last_face = None
+        next_presence = 0.
         last_update = time.monotonic()
+        small = np.empty((240, 320, 3), dtype=np.uint8)
         try:
             for frame in self._frames():
                 self.frames += 1
@@ -175,10 +226,16 @@ class HeadTracker:
                     neutral_face = None
                     calibrating.clear()
 
-                small = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
+                mode = self.camera_mode
+                if mode in ("idle", "hands") or (mode == "hands_presence" and now < next_presence):
+                    continue
+                cv2.resize(frame, (320, 240), dst=small, interpolation=cv2.INTER_AREA)
                 sample = sampler.sample(small, now)
                 face_seen = sample is not None
                 self.presence.update(face_seen, now)
+                if mode != "tracking":
+                    next_presence = now + .15
+                    continue
                 if face_seen:
                     self.detections += 1
                     if calibrating and now - last_face > .45:
@@ -194,13 +251,9 @@ class HeadTracker:
                             eye = smoother.published
                         self.latest = (eye, "Calibrating - face the screen")
                     else:
-                        # Approximate translation from apparent face size and camera image position.
-                        # The C920 is facing the viewer, so its horizontal image axis is reversed.
-                        depth = np.clip(NEUTRAL[2] * neutral_face[2] / sample[2], 0.50, 1.20)
-                        xy = (sample[:2] - neutral_face[:2]) * depth / 240
-                        xy[0] *= 1 if self.mirrored else -1
-                        target = np.array([np.clip(xy[0], -.26, .26), np.clip(xy[1], -.18, .18), depth])
+                        target = eye_translation(sample, neutral_face, self.mirrored)
                         eye = smoother.update(target, now - last_update)
+                        self.tracked_at = now
                         self.latest = (eye, "Tracking")
                     if eye is not previous_eye:
                         win32event.SetEvent(self.pose_changed)
@@ -217,7 +270,9 @@ class HeadTracker:
             win32event.SetEvent(self.pose_changed)
 
     def close(self):
-        self.stop.set()
+        with self.mode_changed:
+            self.stop.set()
+            self.mode_changed.notify_all()
         self.worker.join(timeout=2)
 
 
@@ -387,23 +442,42 @@ def orbit_eye(pane, eye):
     return np.where((horizontal, vertical, True), eye, NEUTRAL)
 
 
-def pane_world(role, p, screen_width, eye):
+def frame_dimensions(role, pane, screen_width):
     import monitor_settings as ms
+    aspect = ms.aspects(pane)[1]
+    scale = pane["scale"] / 100
+    if "frame_diagonal" in pane:
+        h = pane["frame_diagonal"] * scale / math.hypot(1, aspect)
+        return h * aspect * pane.get("frame_aspect_factor", 1), h
+    basis = pane.get("frame_basis", role)
+    long_edge = (ms.PLACEMENT[basis][3] if basis in ms.PLACEMENT else .16 * screen_width) * scale
+    return long_edge * min(1, aspect), long_edge / max(1, aspect)
+
+
+def pane_world(role, p, screen_width, eye, *, manual=False, shift=None):
+    import monitor_settings as ms
+    width, height = frame_dimensions(role, p, screen_width)
+    role = p.get("frame_basis", role)
     if role in ms.PLACEMENT:
-        px,py,pz,width = ms.PLACEMENT[role]
+        px,py,pz,_ = ms.PLACEMENT[role]
     else:
         row, column = divmod(ms.EXTRA_ROLES.index(role), 3)
         px = (0, -.23, .23)[column] * screen_width
         py = (-.22, .22)[row] * screen_width
-        pz, width = -.16, .16 * screen_width
+        pz = -.16
     pivot = np.array([px,py,pz], dtype=float)
+    pivot[2] += p.get("depth", 0) / 100
     depth_factor = (NEUTRAL[2] - pivot[2]) / NEUTRAL[2]
     pivot[0] += p["x"] / 100 * screen_width * depth_factor
     pivot[1] += p["y"] / 100 * screen_width * VIEW_HEIGHT / VIEW_WIDTH * depth_factor
-    _, aspect = ms.aspects(p)
-    long_edge = width * p["scale"] / 100
-    world = corners(pivot, long_edge*min(1,aspect), long_edge/max(1,aspect), orbit_eye(p, eye),
-                    p["yaw"], p["pitch"], p["roll"])
+    if manual:
+        if shift is not None:
+            pivot += shift
+        return corners(pivot, width, height, eye, roll=p["roll"])
+    # Track relative to a forward-facing monitor. Its lateral placement must
+    # never introduce an implicit yaw or pitch.
+    tracking_eye = orbit_eye(p, eye) + np.array([pivot[0], pivot[1], 0.])
+    world = corners(pivot, width, height, tracking_eye, p["yaw"], p["pitch"], p["roll"])
     return world
 
 
@@ -466,7 +540,7 @@ def _tracked_surfaces(panes, screen_width, eye):
     hinged = panes.get("Center", {}).get("hinged_sides", False)
     result = {
         role: curved_surface(pane_world(role, pane, screen_width, eye), pane.get("curvature", 0))
-        for role, pane in panes.items() if not (hinged and role in ("Left", "Right"))
+        for role, pane in panes.items() if not ms.hinged_side(panes, role)
     }
     if not hinged:
         return result
@@ -475,12 +549,10 @@ def _tracked_surfaces(panes, screen_width, eye):
     down = edges[0, 1] - edges[0, 0]
     down /= np.linalg.norm(down)
     for role, sign in (("Left", -1), ("Right", 1)):
-        if role not in panes:
+        if role not in panes or not ms.hinged_side(panes, role):
             continue
         pane = panes[role]
-        _, aspect = ms.aspects(pane)
-        size = ms.PLACEMENT[role][3] * pane["scale"] / 100
-        width, height = size * min(1, aspect), size / max(1, aspect)
+        width, height = frame_dimensions(role, pane, screen_width)
         degrees = pane.get("curvature", 0)
         hinge = edges[0 if sign < 0 else 1].mean(axis=0)
         toward = orbit_eye(pane, eye) - hinge
@@ -508,53 +580,201 @@ class BoundedWorkspace:
     """Limit head-driven rotation in the same view frustum used by project()."""
     def __init__(self, panes, screen_width):
         self.panes = panes
+        captured = panes.get("Center", {}).get("static_eye")
+        self.static_eye = np.asarray(captured) if captured is not None else None
+        self.manual = self.static_eye is not None and panes.get("Center", {}).get("manual_eye", False)
         self.width = screen_width
         self.neutral = _tracked_surfaces(panes, screen_width, NEUTRAL)
         if panes.get("Center", {}).get("hinged_sides"):
-            self.groups = [tuple(role for role in self.neutral if role in ("Center", "Left", "Right"))]
-            self.groups.extend((role,) for role in self.neutral if role not in ("Center", "Left", "Right"))
+            group = placement_group(panes, "Center")
+            self.groups = [group, *((role,) for role in self.neutral if role not in group)]
         else:
             self.groups = [(role,) for role in self.neutral]
         # One preview pixel of guard space also covers float32 clip-space rounding.
         self.slope = NEUTRAL[2] / (screen_width * (np.array([VIEW_WIDTH, VIEW_HEIGHT]) / 2 - 1) / VIEW_WIDTH)
-        # Oversized saved layouts may already cross the border at rest. Give those
-        # a fixed depth correction once, so a lean never changes pane size to fit.
-        self.retreat = [max(0., self.overflow(self.neutral, group)) for group in self.groups]
+        self.shifts = []
+        self.retreat = []
+        for roles in self.groups:
+            points = np.concatenate([self.neutral[r] for r in roles])
+            # Intersect the legal translations of every vertex. Only a surface
+            # wider or taller than the entire output needs depth compensation.
+            radius = (NEUTRAL[2] - points[:, 2, None]) / self.slope
+            low = (-radius - points[:, :2]).max(axis=0)
+            high = (radius - points[:, :2]).min(axis=0)
+            retreat = max(0., float(np.max((low-high) * self.slope / 2)))
+            shift = np.clip(np.zeros(2), low-retreat/self.slope, high+retreat/self.slope)
+            self.shifts.append(np.array([*shift, -retreat]))
+            self.retreat.append(retreat)
 
-    def overflow(self, geometry, roles):
-        points = np.concatenate([geometry[role] for role in roles])
+    def overflow(self, geometry, roles, shift=0):
+        points = np.concatenate([geometry[role] for role in roles]) + shift
         required = np.max(np.abs(points[:, :2]) * self.slope, axis=1)
         return np.max(required + points[:, 2] - NEUTRAL[2])
 
     def at(self, eye):
+        if self.static_eye is not None:
+            eye = self.static_eye
+        if self.manual:
+            result = {}
+            for role, pane in self.panes.items():
+                shift = np.zeros(3)
+                shift[2] = min(0., eye[2] - .05 - pane_world(role, pane, self.width, NEUTRAL).mean(axis=0)[2])
+                for _ in range(32):
+                    outline = curved_surface(pane_world(role, pane, self.width, eye, manual=True, shift=shift),
+                                             pane.get("curvature", 0))
+                    excess = self.overflow({role: outline}, (role,))
+                    if excess <= 1e-9:
+                        break
+                    shift[2] -= excess + .001
+                result[role] = outline
+            return result
         desired = self.neutral if np.array_equal(eye, NEUTRAL) else _tracked_surfaces(self.panes, self.width, eye)
         result = {}
-        for roles, retreat in zip(self.groups, self.retreat):
+        for roles, shift in zip(self.groups, self.shifts):
             safe = desired
-            if self.overflow(desired, roles) > retreat:
+            if desired is not self.neutral and self.overflow(desired, roles, shift) > 1e-12:
                 safe = self.neutral
                 low, high = 0., 1.
                 group_panes = {role: self.panes[role] for role in roles}
                 for _ in range(12):
                     mid = (low + high) / 2
                     candidate = _tracked_surfaces(group_panes, self.width, NEUTRAL + (eye - NEUTRAL) * mid)
-                    if self.overflow(candidate, roles) <= retreat:
+                    if self.overflow(candidate, roles, shift) <= 1e-12:
                         safe, low = candidate, mid
                     else:
                         high = mid
             for role in roles:
-                result[role] = safe[role] if retreat == 0 else safe[role] - (0, 0, retreat)
+                result[role] = safe[role] + shift
         return result
 
 
 def placement_group(panes, role):
-    if role in ("Center", "Left", "Right") and panes.get("Center", {}).get("hinged_sides"):
-        return tuple(r for r in ("Center", "Left", "Right") if r in panes)
+    from monitor_settings import hinged_side
+    if role == "Center" or hinged_side(panes, role):
+        return tuple(r for r in ("Center", "Left", "Right") if r in panes and (r == "Center" or hinged_side(panes, r)))
     return (role,)
 
 
 def workspace_world(panes, screen_width, eye):
     return BoundedWorkspace(panes, screen_width).at(eye)
+
+
+def diagonal_inches(outline, display, viewport):
+    # Average both corner-to-corner distances so a tilted frame has one readout.
+    quad = outline[[0, len(outline)//2-1, len(outline)//2, -1]]
+    diagonals = (quad[:2] - quad[2:]) * (display.width_mm, display.height_mm) / viewport
+    return float(np.linalg.norm(diagonals, axis=1).mean() / 25.4)
+
+
+def diagonal_unit(panes, role, screen_width, display):
+    """World length of one face-on inch at zero depth offset."""
+    import monitor_settings as ms
+    anchor = placement_group(panes, role)[0]
+    pane = panes[anchor]
+    basis = pane.get("frame_basis", anchor)
+    depth = ms.PLACEMENT.get(basis, (0, 0, -.16, 0))[2]
+    return float(25.4 / display.height_mm * screen_width * VIEW_HEIGHT / VIEW_WIDTH *
+                 (NEUTRAL[2] - depth) / NEUTRAL[2])
+
+
+def sync_frame_sizes(panes, screen_width, display):
+    for role, pane in panes.items():
+        if "diagonal_inches" in pane:
+            set_frame_geometry(pane, panes, role, screen_width, display)
+
+
+def set_frame_geometry(pane, panes, role, screen_width, display):
+    pane["frame_aspect_factor"] = (display.height_mm / VIEW_HEIGHT) / (display.width_mm / VIEW_WIDTH)
+    pane["frame_diagonal"] = pane["diagonal_inches"] * diagonal_unit(panes, role, screen_width, display)
+
+
+def size_pane_inches(panes, role, screen_width, eye, display, inches):
+    """Set the face-on diagonal, independent of placement and tracking pose."""
+    pane = dict(panes[role], scale=100, diagonal_inches=inches)
+    set_frame_geometry(pane, panes, role, screen_width, display)
+    return pane
+
+
+def smart_align(panes, screen_width, eye):
+    """Dock projected frames to nearby neighbors and keep the arrangement on screen."""
+    span = np.array([VIEW_WIDTH, VIEW_HEIGHT])
+    gap = 4.0  # Preview pixels at the canonical projection size.
+    eye = np.asarray(panes["Center"].get("static_eye") or eye)
+
+    def bounds(surface):
+        points = project(surface, screen_width)
+        return np.array([points.min(axis=0), points.max(axis=0)], dtype=float)
+
+    def dock_delta(box, neighbor, axis, side, fraction):
+        cross = 1 - axis
+        delta = np.empty(2)
+        delta[axis] = neighbor[side, axis] - box[1-side, axis] + (gap if side else -gap)
+        edges = neighbor[:, cross] - box[:, cross]
+        delta[cross] = edges[0] + fraction * (edges[1] - edges[0])
+        return delta
+
+    boxes = {role: bounds(q) for role, q in workspace_world(panes, screen_width, eye).items()}
+    group = placement_group(panes, "Center")
+    placed = {r: boxes[r] for r in group}
+    pending = [r for r in panes if r not in group]
+    docks = {}
+
+    def overlaps(box, other):
+        return np.all(np.minimum(box[1], other[1]) - np.maximum(box[0], other[0]) > .5)
+
+    while pending:
+        choices = []
+        near = np.min([b[0] for b in placed.values()], axis=0)
+        far = np.max([b[1] for b in placed.values()], axis=0)
+        for role in pending:
+            for parent, neighbor in placed.items():
+                for axis in (0, 1):
+                    for side in (0, 1):
+                        for fraction in (.5, 0., 1.):
+                            delta = dock_delta(boxes[role], neighbor, axis, side, fraction)
+                            box = boxes[role] + delta
+                            extent = np.maximum(far, box[1]) - np.minimum(near, box[0])
+                            if (extent <= span - 2 + .001).all() and not any(overlaps(box, b) for b in placed.values()):
+                                travel = delta / span
+                                choices.append((np.dot(travel, travel), role, parent, axis, side, fraction))
+        if not choices:
+            raise ValueError("These frames could not fit together. Reduce a frame’s size or change the rough layout.")
+        _, role, parent, axis, side, fraction = min(choices, key=lambda choice: choice[0])
+        docks[role] = parent, axis, side, fraction
+        placed[role] = boxes[role] + dock_delta(boxes[role], placed[parent], axis, side, fraction)
+        pending.remove(role)
+
+    # Translate the plan just enough to fit. In particular, two large frames
+    # can sit side by side even when neither fits beside the original Center.
+    draft = {r: dict(panes[r]) for r in panes}
+    anchor = boxes["Center"].mean(axis=0)
+    for _ in range(8):
+        near = np.min([b[0] for b in placed.values()], axis=0)
+        far = np.max([b[1] for b in placed.values()], axis=0)
+        anchor += np.maximum(0, 1-near) + np.minimum(0, span-1-far)
+        for role in ("Center", *docks):
+            members = group if role == "Center" else (role,)
+            pane = draft[role]
+            for _ in range(16):
+                surfaces = workspace_world({r: draft[r] for r in members}, screen_width, eye)
+                placed.update({r: bounds(q) for r, q in surfaces.items()})
+                if role == "Center":
+                    delta = anchor - placed[role].mean(axis=0)
+                else:
+                    parent, axis, side, fraction = docks[role]
+                    delta = dock_delta(placed[role], placed[parent], axis, side, fraction)
+                if np.max(np.abs(delta)) < .25:
+                    break
+                pane["x"], pane["y"] = map(float, np.clip(
+                    np.array([pane["x"], pane["y"]]) + 100 * delta / span, -100, 100))
+            else:
+                break
+        else:
+            if all((b[0] >= -.5).all() and (b[1] <= span+.5).all() for b in placed.values()):
+                if not any(overlaps(placed[r], placed[s]) for r in docks for s in placed if r != s):
+                    return {r: (draft[r]["x"], draft[r]["y"]) for r in ("Center", *docks)}
+                break
+    raise ValueError("These frames could not align at their current sizes and angles. Adjust the rough layout and try again.")
 
 
 def projected_overlap(first, second):
@@ -587,13 +807,15 @@ def best_pane_scale(panes, role, visible_roles, screen_width, eye):
 
     visible_roles = tuple(visible_roles)
     # A wider hinged center also moves the side panes.
-    affected = (tuple(r for r in visible_roles if r in ("Center", "Left", "Right"))
-                if role == "Center" and panes["Center"].get("hinged_sides") else (role,))
+    affected = placement_group(panes, role) if role == "Center" else (role,)
     pairs = [(a, b) for a, b in combinations(visible_roles, 2) if a in affected or b in affected]
     group = placement_group(panes, role)
     candidate = {r: panes[r] for r in group}
     candidate[role] = dict(panes[role])
     poses = (NEUTRAL,) if np.array_equal(eye, NEUTRAL) else (NEUTRAL, eye)
+    captured = panes.get("Center", {}).get("static_eye")
+    if captured is not None:
+        poses = (np.asarray(captured),)
     fixed = {r: p for r, p in panes.items() if r not in group}
     fixed_workspace = BoundedWorkspace(fixed, screen_width) if fixed else None
     neighbors = [
@@ -667,8 +889,24 @@ def stream_pose(tracker, screen_width, bridge=None):
     draft_version = 0
     frozen_eye = None
     reported_eye = None
+    reported_stamp = None
     reported_presence = None
     workspace = None
+    # The regular workspace negotiates a four-float trailer with its projector.
+    # Standalone pose consumers retain the original vertex-only format.
+    scene_packet = np.zeros(4, dtype="<f4") if os.environ.get("VRM_SCENE_POSE") == "1" else None
+    scene_width = screen_width
+    display = None
+    if output := os.environ.get("VRM_SCENE_OUTPUT"):
+        from physical_display import detect
+        # The estimated width is only used when the monitor has no EDID.
+        display = detect(output, (0, 0, VIEW_WIDTH, VIEW_HEIGHT), screen_width)
+    calibration_path = ms.PATH.with_name("screen-calibration.json")
+    calibration_stamp = None
+    wallpaper_path = ms.PATH.with_name("live-wallpaper.json")
+    wallpaper_stamp = None
+    tide_vault = False
+    previous_viewer = None
     signals = [bridge.recenter, bridge.changed, tracker.pose_changed] if bridge else [tracker.pose_changed]
     host = None
     if os.environ.get("VRM_POSE_HOST_PID"):
@@ -683,6 +921,25 @@ def stream_pose(tracker, screen_width, bridge=None):
             next_check = 0
         if time.monotonic() >= next_check:
             next_check = time.monotonic() + .4
+            if scene_packet is not None:
+                try:
+                    stamp = wallpaper_path.stat().st_mtime_ns
+                except FileNotFoundError:
+                    stamp = 0
+                if stamp != wallpaper_stamp:
+                    selection = ms.load_preference(wallpaper_path, {})
+                    tide_vault = isinstance(selection, dict) and selection.get("scene") == "tide-vault"
+                    wallpaper_stamp = stamp
+            if display is not None:
+                try:
+                    stamp = calibration_path.stat().st_mtime_ns
+                except FileNotFoundError:
+                    stamp = 0
+                if stamp != calibration_stamp:
+                    calibrated = display.with_saved_calibration(ms.load_preference(calibration_path, {}))
+                    scene_width = calibrated.width_mm / 1000
+                    calibration_stamp = stamp
+                    workspace = previous = previous_viewer = None
             if desktop_aspect and not fixed_home:
                 chosen = ms.load_preference(ms.PATH.with_name("window-main-zone.json"), "Center")
                 chosen = chosen if chosen in roles else "Center"
@@ -696,21 +953,39 @@ def stream_pose(tracker, screen_width, bridge=None):
                 settings = {role: saved.get(role, settings[role]) for role in roles}
                 version = stamp
                 previous = None
-        eye, _ = tracker.latest
+        panes = draft["panes"] if draft else settings
+        mode = "tracking"
+        if panes.get("Center", {}).get("manual_eye") or (panes.get("Center", {}).get("static_eye") is not None and not draft and not tide_vault):
+            hands = bridge and bridge.hand_enabled()
+            presence_needed = bridge and bridge.presence_enabled()
+            if hands:
+                mode = "hands_presence" if presence_needed else "hands"
+            else:
+                mode = "presence" if presence_needed else "idle"
+        tracker.set_camera_mode(mode)
+        eye, status = tracker.latest
+        viewer = (frozen_eye if draft else eye) if tide_vault else None
         if bridge:
             presence = tracker.presence.at(time.monotonic())
             if presence != reported_presence:
                 bridge.publish_presence(presence)
                 reported_presence = presence
-        if bridge and eye is not reported_eye:
-            bridge.publish_eye(eye)
-            reported_eye = eye
-        if draft:
+        stamp = tracker.tracked_at if mode == "tracking" and status == "Tracking" else 0.
+        if bridge and (eye is not reported_eye or stamp != reported_stamp):
+            bridge.publish_eye(eye, stamp)
+            reported_eye, reported_stamp = eye, stamp
+        if workspace is None or workspace.panes is not panes:
+            if display is not None and draft is None:
+                sync_frame_sizes(panes, screen_width, calibrated)
+            workspace = BoundedWorkspace(panes, screen_width)
+        if tide_vault and workspace.manual:
+            viewer = workspace.static_eye
+        if workspace.static_eye is not None:
+            eye = workspace.static_eye
+        elif draft:
             eye = frozen_eye
-        if eye is not previous:
-            panes = draft["panes"] if draft else settings
-            if workspace is None or workspace.panes is not panes:
-                workspace = BoundedWorkspace(panes, screen_width)
+        geometry_changed = eye is not previous
+        if geometry_changed:
             geometry = workspace.at(eye)
             for index, role in enumerate(roles):
                 p = panes[role]
@@ -719,9 +994,24 @@ def stream_pose(tracker, screen_width, bridge=None):
                 if role == main_role:
                     desktop = desktop_aspect
                 pose_vertices(geometry[role], screen_width, desktop/aspect, packet[index])
-            sys.stdout.buffer.write(memoryview(packet).cast("B"))
-            sys.stdout.buffer.flush()
+        if geometry_changed or viewer is not previous_viewer:
+            try:
+                sys.stdout.buffer.write(memoryview(packet).cast("B"))
+                if scene_packet is not None:
+                    scene_packet[:] = (*viewer, scene_width) if viewer is not None else 0
+                    sys.stdout.buffer.write(memoryview(scene_packet).cast("B"))
+                sys.stdout.buffer.flush()
+            except OSError as error:
+                # Windows CRT can report EINVAL when the projector closes its pipe.
+                import stat
+                fd = sys.stdout.fileno()
+                if error.errno not in (errno.EPIPE, errno.EINVAL) or not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                    raise
+                with open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), fd)
+                return
             previous = eye
+            previous_viewer = viewer
         # Wake for pose changes, editor drags, or recenter requests. Check settings periodically.
         signal = win32event.WaitForMultipleObjects(signals, False, max(1, round((next_check - time.monotonic()) * 1000)))
         if bridge and signal == win32event.WAIT_OBJECT_0:
@@ -773,7 +1063,7 @@ def main():
                 hands = HandWorker(bridge, args.mirrored_camera)
                 cleanup.callback(hands.close)
         tracker = HeadTracker(args.camera, args.model, args.mirrored_camera, hands,
-                              wait_for_camera=args.stream_pose)
+                              wait_for_camera=args.stream_pose, start_idle=args.stream_pose)
         cleanup.callback(tracker.close)
         if args.probe is not None:
             time.sleep(args.probe)

@@ -105,9 +105,9 @@ def build(args, payload, out):
     run(args.signtool, "verify", "/pa", CACHE / "vc_redist.x64.exe")
     source = payload / "prototypes/webcam"
     source.mkdir(parents=True)
-    for name in ("workspace", "desktop_session", "recovery", "preview", "monitor_settings",
+    for name in ("workspace", "desktop_session", "startup_screen", "windows_startup", "recovery", "preview", "monitor_settings",
                  "layout_preview", "glass_panel", "workspace_styles", "settings_pages", "camera_presence", "camera_capture",
-                 "window_zones", "hand_gestures"):
+                 "window_zones", "hand_gestures", "monitor_gizmo", "physical_display"):
         shutil.copy2(ROOT / f"prototypes/webcam/{name}.py", source)
     (binary / "webcam").mkdir()
     shutil.copy2(CACHE / MODEL, binary / "webcam")

@@ -1,5 +1,6 @@
 """Per-monitor settings for the tracked desktop workspace."""
 import json
+from math import gcd, hypot, isfinite
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -15,6 +16,11 @@ ALL_ROLES = ROLES + EXTRA_ROLES
 ORIENTATIONS = ("Landscape", "Portrait", "Landscape (flipped)", "Portrait (flipped)")
 PATH = Path(os.environ["LOCALAPPDATA"]) / "VRM" / "monitors.json"
 RATIOS = ("Match desktop", "16:9", "16:10", "4:3", "21:9", "29:9", "32:9", "9:16", "1:1")
+# These display modes are marketed under a nominal aspect ratio.
+NOMINAL_RESOLUTION_RATIOS = {
+    (1360, 768): "16:9", (1366, 768): "16:9",
+    (2560, 1080): "21:9", (3440, 1440): "21:9", (3840, 1600): "21:9", (5120, 2160): "21:9",
+}
 MIN_SCALE, MAX_SCALE = 10, 300
 MAX_CURVATURE = 90
 # Labels, units and limits shared by the inspector and saved-profile validation.
@@ -22,6 +28,7 @@ PLACEMENT_FIELDS = {
     "scale": ("Size", "%", MIN_SCALE, MAX_SCALE),
     "x": ("Horizontal offset", "%", -100, 100),
     "y": ("Vertical offset", "%", -100, 100),
+    "depth": ("Depth offset", "cm", -60, 40),
     "curvature": ("Curvature", "\N{DEGREE SIGN}", 0, MAX_CURVATURE),
     "yaw": ("Turn", "\N{DEGREE SIGN}", -80, 80),
     "pitch": ("Tilt", "\N{DEGREE SIGN}", -80, 80),
@@ -65,14 +72,56 @@ def desktop_orientation(p):
     return 0 if p["width"] == p["height"] else p["orientation"]
 
 
+def resolution_ratio(width, height):
+    divisor = gcd(width, height)
+    return NOMINAL_RESOLUTION_RATIOS.get((width, height), f"{width // divisor}:{height // divisor}")
+
+
 def defaults(roles=ROLES):
     return {role: dict(width=1920, height=1080, orientation=0, refresh_hz=None, scale=100, x=0, y=0,
                        yaw=0, pitch=0, roll=0, orbit_horizontal=True, orbit_vertical=True,
-                       desktop_x=None, desktop_y=None, ratio=RATIOS[0], curvature=0)
+                       desktop_x=None, desktop_y=None, ratio=RATIOS[0], curvature=0, depth=0)
             for role in roles}
 
 
+def hinged_side(panes, role):
+    return (role in ("Left", "Right") and panes.get("Center", {}).get("hinged_sides", False)
+            and not panes[role].get("detached", False))
+
+
+def duplicate_pane(panes, source, destination, screen_width, eye):
+    import numpy as np
+    from preview import VIEW_WIDTH, VIEW_HEIGHT, project, workspace_world
+
+    pane = dict(panes[source])
+    # Output slots have different physical dimensions and depths at 100% scale.
+    pane["frame_basis"] = pane.get("frame_basis", source)
+    for key in ("hinged_sides", "static_eye", "manual_eye", "detached"):
+        pane.pop(key, None)
+    if destination in ("Left", "Right") and panes["Center"].get("hinged_sides"):
+        pane["detached"] = True
+    pane.update(enabled=True, desktop_x=None, desktop_y=None)
+    def center(points):
+        q = project(points, screen_width)
+        return (q.min(axis=0) + q.max(axis=0)) / (2 * np.array([VIEW_WIDTH, VIEW_HEIGHT]))
+
+    original = center(workspace_world(panes, screen_width, eye)[source])
+    target = original + np.where(original < .5, .04, -.04)
+    for _ in range(8):
+        delta = target - center(workspace_world({destination: pane}, screen_width, eye)[destination])
+        if np.max(np.abs(delta)) < .0005:
+            break
+        pane["x"], pane["y"] = map(float, np.clip(
+            np.array([pane["x"], pane["y"]]) + 100 * delta, -100, 100))
+    return pane
+
+
 def validate(p):
+    if p.get("frame_basis", "Center") not in ALL_ROLES or type(p.get("detached", False)) is not bool:
+        raise ValueError("Invalid monitor frame placement.")
+    for key in ("frame_diagonal", "frame_aspect_factor", "diagonal_inches"):
+        if key in p and (type(p[key]) not in (int, float) or not isfinite(p[key]) or p[key] <= 0):
+            raise ValueError("Invalid monitor frame dimensions.")
     if p.get("ratio", RATIOS[0]) not in RATIOS:
         raise ValueError("Choose a supported frame ratio.")
     if any(type(p[k]) is not int or p[k] <= 0 for k in ("width", "height")):
@@ -83,11 +132,17 @@ def validate(p):
         raise ValueError("Choose a display orientation.")
     if any(type(p.get(key, True)) is not bool for key in ("orbit_horizontal", "orbit_vertical")):
         raise ValueError("Choose whether to enable each orbit axis.")
+    eye = p.get("static_eye")
+    if eye is not None and (not isinstance(eye, list) or len(eye) != 3 or
+                            any(type(v) not in (float, int) or not isfinite(v) for v in eye) or eye[2] <= 0):
+        raise ValueError("Invalid saved viewer position.")
+    if type(p.get("manual_eye", False)) is not bool or (p.get("manual_eye") and eye is None):
+        raise ValueError("Invalid manual viewer position.")
     if type(p.get("enabled", True)) is not bool or any(
             p.get(key) is not None and type(p[key]) is not int for key in ("desktop_x", "desktop_y")):
         raise ValueError("Invalid desktop placement.")
     for key in PLACEMENT_FIELDS:
-        placement_value(key, p.get(key, 0) if key == "curvature" else p[key])
+        placement_value(key, p.get(key, 0) if key in ("curvature", "depth") else p[key])
 
 
 def load(source=None):
@@ -143,8 +198,15 @@ def layout_snapshot(settings, roles):
     for role, pane in snapshot.items():
         for key in pane:
             pane[key] = settings[role].get(key, pane[key])
+        for key in ("frame_basis", "detached", "frame_diagonal", "frame_aspect_factor", "diagonal_inches"):
+            if key in settings[role]:
+                pane[key] = settings[role][key]
     if settings["Center"].get("hinged_sides"):
         snapshot["Center"]["hinged_sides"] = True
+    if settings["Center"].get("static_eye") is not None:
+        snapshot["Center"]["static_eye"] = list(settings["Center"]["static_eye"])
+        if settings["Center"].get("manual_eye"):
+            snapshot["Center"]["manual_eye"] = True
     return snapshot
 
 
@@ -207,20 +269,31 @@ def workspace_theme():
 class LayoutEditor:
     def __init__(self, dialog, settings, modes, apply, screen_width, bridge, on_move,
                  add_monitor=None, remove_monitor=None, window_zones=False, *,
-                 initial_role="Center", initial_tab=None, source_actions=(), source_status=None, virtual_home=None):
+                 initial_role="Center", initial_tab=None, source_actions=(), source_status=None, virtual_home=None,
+                 duplicate_monitor=None, physical_display=None):
         import numpy as np
         self.bridge = bridge
-        self.eye = np.asarray(bridge.eye())
-        self.base = settings
+        self.eye = np.asarray(settings["Center"].get("static_eye") or bridge.eye())
         self.win, self.modes, self.apply = dialog, modes, apply
         self.data = {role: dict(p) for role,p in settings.items()}
         self.screen_width = screen_width
+        from physical_display import PhysicalDisplay
+        self.detected_display = physical_display or PhysicalDisplay(
+            "", "Output", screen_width*1000, screen_width*1000*9/16, "estimated")
+        self.calibration_path = PATH.with_name("screen-calibration.json")
+        self.display = self.detected_display.with_saved_calibration(load_preference(self.calibration_path, {}))
+        from preview import sync_frame_sizes
+        sync_frame_sizes(self.data, screen_width, self.display)
+        self.base = {role: dict(pane) for role, pane in self.data.items()}
+        self.last_diagonal = None
         self.role = initial_role if initial_role in modes else "Center"
         self.drag = None
         self.drag_timer = None
         self.last_point = None
         self.guides = []
         self.outline_points = {}
+        self.projected_frames = {}
+        self.last_offsets = {}
         self.outline_size = None
         self.fields = {}
         self.virtual_home = virtual_home
@@ -231,7 +304,6 @@ class LayoutEditor:
         colors = theme(dialog)
         self.outline_color = colors["text"] if colors else "#b6c3c3"
         self.selection_color = colors["selected"] if colors else ACCENT
-        self.handle_border = colors["selected_text"] if colors else BG
         self.canvas = tk.Canvas(dialog, bg="#fe00fd", highlightthickness=0)
         self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
         from glass_panel import Glass
@@ -249,9 +321,8 @@ class LayoutEditor:
         roles = ttk.Combobox(picker, width=10, font=("Segoe UI", 10), textvariable=self.selected, values=list(modes), state="readonly")
         roles.grid(row=0, column=1, sticky="ew")
         roles.bind("<<ComboboxSelected>>", lambda _: self.select(self.selected.get()))
-        if add_monitor or remove_monitor:
-            picker_actions = ttk.Frame(picker)
-            picker_actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(gap, 0))
+        picker_actions = ttk.Frame(picker)
+        picker_actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(gap, 0))
         if add_monitor:
             ttk.Button(picker_actions, text="Add zone" if window_zones else "Add monitor", style="Add.TButton",
                        command=lambda: add_monitor(glass)).grid(
@@ -274,7 +345,18 @@ class LayoutEditor:
                 button.bind("<Return>", lambda event: event.widget.invoke())
                 self.close_buttons[role] = self.canvas.create_window(
                     0, 0, window=button, anchor="ne", width=self.close_size, height=self.close_size)
+        second_row = int(bool(add_monitor or remove_monitor))
+        action_padding = (gap if second_row else 0, 0)
+        ttk.Button(picker_actions, text="Smart Align", command=self.smart_align,
+                   state="normal" if len(modes) > 1 else "disabled").grid(
+                       row=second_row, column=0, sticky="w", padx=(0, gap), pady=action_padding)
+        if duplicate_monitor:
+            ttk.Button(picker_actions, text="Duplicate zone" if window_zones else "Duplicate monitor",
+                       command=lambda: self.duplicate(duplicate_monitor)).grid(
+                           row=second_row, column=1, sticky="w", pady=action_padding)
         style = ttk.Style(dialog)
+        from monitor_gizmo import MonitorGizmo
+        self.gizmo = MonitorGizmo(self.canvas, glass.px)
         style.configure("Layout.TNotebook", borderwidth=0, tabmargins=0)
         style.configure("Layout.TNotebook.Tab", padding=(gap, gap // 2), foreground=MUTED)
         style.map("Layout.TNotebook.Tab", foreground=[("selected", BG)],
@@ -316,15 +398,17 @@ class LayoutEditor:
 
         tabs = {
             "Placement": [
-                ("Frame", [("ratio", "Frame ratio"), ("scale", "Size"), ("curvature", "Curvature")]),
-                ("Position on output", [("x", "Horizontal offset"), ("y", "Vertical offset")]),
+                ("Frame", [("diagonal_inches", "Screen diagonal"), ("ratio", "Frame ratio"),
+                           ("curvature", "Curvature")]),
+                ("Position on output", [("x", "Horizontal offset"), ("y", "Vertical offset"), ("depth", "Depth offset")]),
             ],
             "Angle & tracking": [
                 ("Rotation", [("yaw", "Turn"), ("pitch", "Tilt"), ("roll", "Roll")]),
                 ("Follow head movement", [("orbit_horizontal", "Horizontal"), ("orbit_vertical", "Vertical")]),
             ],
             "Display": [
-                ("Display mode", [("resolution", "Resolution"), ("refresh_hz", "Refresh rate"), ("orientation", "Orientation")]),
+                ("Display mode", [("resolution_ratio", "Aspect ratio"), ("resolution", "Resolution"),
+                                  ("refresh_hz", "Refresh rate"), ("orientation", "Orientation")]),
                 ("Advanced Windows position", [("desktop_x", "Desktop X"), ("desktop_y", "Desktop Y")]),
             ],
         }
@@ -332,7 +416,8 @@ class LayoutEditor:
             del tabs["Display"]
             dimensions = [("resolution", "Frame dimensions"), ("orientation", "Orientation")]
             if virtual_home:
-                dimensions.insert(1, ("refresh_hz", "Refresh rate"))
+                dimensions.insert(0, ("resolution_ratio", "Aspect ratio"))
+                dimensions.insert(2, ("refresh_hz", "Refresh rate"))
             tabs["Source"] = [("Source dimensions", dimensions)]
         self.source_controls = []
         self.source_status = source_status
@@ -368,9 +453,18 @@ class LayoutEditor:
                             self.orientation_label = field_label
                         elif key == "refresh_hz":
                             self.refresh_label = field_label
+                        elif key == "resolution_ratio":
+                            self.resolution_ratio_label = field_label
+                        elif key == "resolution":
+                            self.resolution_label = field_label
                         var = tk.StringVar(page)
-                        choice = key in ("resolution", "refresh_hz", "ratio", "orientation")
-                        if choice:
+                        choice = key in ("resolution_ratio", "resolution", "refresh_hz", "ratio", "orientation")
+                        if key == "diagonal_inches":
+                            field = ttk.Combobox(page, textvariable=var, width=8, state="readonly")
+                            field.bind("<<ComboboxSelected>>", self.field_change)
+                            ttk.Label(page, text="in", style="Status.TLabel").grid(row=row, column=2, sticky="w",
+                                                                                padx=(gap // 2, 0))
+                        elif choice:
                             field = ttk.Combobox(page, textvariable=var, state="readonly", width=13, font=("Segoe UI", 10))
                             field.bind("<<ComboboxSelected>>", self.field_change)
                         else:
@@ -390,6 +484,10 @@ class LayoutEditor:
                     self.fields[key] = var, field
                     row += 1
                 if heading == "Frame":
+                    self.display_hint = add_hint()
+                    ttk.Button(page, text="Calibrate physical screen…", command=self.calibrate_display).grid(
+                        row=row, column=0, columnspan=3, sticky="w")
+                    row += 1
                     ttk.Button(page, text="Fit available space", command=self.best_size).grid(
                         row=row, column=1, columnspan=2, sticky="w", pady=(gap // 2, 0))
                     row += 1
@@ -402,6 +500,16 @@ class LayoutEditor:
                                     row=row, column=0, columnspan=3, sticky="w", pady=(gap, 0))
                 row += 1
                 add_hint("Snapping aligns the frame to nearby grid lines and monitor edges while you drag.")
+            if title == "Angle & tracking":
+                ttk.Label(page, text="Workspace aim", style="LayoutGroup.TLabel").grid(
+                    row=row, column=0, columnspan=3, sticky="w", pady=(gap, gap // 2))
+                row += 1
+                actions = ttk.Frame(page)
+                actions.grid(row=row, column=0, columnspan=3, sticky="w")
+                ttk.Button(actions, text="Capture camera aim", command=lambda: self.set_static(True)).pack(side="left")
+                self.resume_tracking = ttk.Button(actions, text="Resume tracking", command=lambda: self.set_static(False))
+                self.resume_tracking.pack(side="left", padx=(gap, 0))
+                row += 1
             hint = add_hint()
 
             def wrap_hints(event, labels=hints):
@@ -443,9 +551,132 @@ class LayoutEditor:
         self.canvas.bind("<Configure>", lambda _: self.draw())
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<ButtonRelease-1>", self.release)
+        self.canvas.bind("<Motion>", self.hover)
+        self.canvas.bind("<Leave>", lambda _: self.gizmo.highlight(None) if self.gizmo.gesture is None else None)
+        self.canvas.bind("<Destroy>", self.cancel_drag)
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         self.populate()
         self.publish()
+
+    def calibrate_display(self):
+        from tkinter import simpledialog
+        inches = simpledialog.askfloat("Calibrate physical screen",
+                                       f"Active screen diagonal of {self.display.name}, in inches (exclude the bezel):",
+                                       initialvalue=round(self.display.inches, 2), minvalue=1, maxvalue=500,
+                                       parent=self.inspector)
+        if inches is None:
+            return
+        try:
+            self.read_fields()
+            calibrated = self.detected_display.calibrated(inches)
+            existing = load_preference(self.calibration_path, {})
+            save({**existing, calibrated.identity: inches}, destination=self.calibration_path)
+        except (ValueError, OSError) as error:
+            self.show_error(error)
+            return
+        self.display = calibrated
+        self.publish()
+        self.populate()
+        self.draw()
+
+    def update_diagonal(self, *, force=False):
+        from preview import diagonal_unit, frame_dimensions
+        var, _ = self.fields["diagonal_inches"]
+        if force or var.get() == self.last_diagonal:
+            pane = self.data[self.role]
+            selected = pane.get("diagonal_inches")
+            if selected is None:
+                width, height = frame_dimensions(self.role, pane, self.screen_width)
+                unit = diagonal_unit(self.data, self.role, self.screen_width, self.display)
+                selected = round(hypot(width / pane.get("frame_aspect_factor", 1), height) / unit, 1)
+            label = f"{selected:g}"
+            if var.get() != label:
+                var.set(label)
+            self.last_diagonal = label
+
+    def describe_output(self):
+        message = "Screen diagonal is measured face-on at zero depth offset. Positive depth brings the monitor closer."
+        self.display_hint.configure(text=f"{self.display.name} · {self.display.inches:.1f} in {self.display.source}. {message}")
+
+    def set_static(self, enabled):
+        import numpy as np
+        try:
+            self.read_fields()
+            eye = self.bridge.capture_eye() if enabled else self.bridge.eye()
+            if eye is None:
+                raise ValueError("Face the camera and wait for tracking, then capture again.")
+        except ValueError as error:
+            self.show_error(error)
+            return
+        self.eye = np.asarray(eye)
+        self.data["Center"].pop("manual_eye", None)
+        if enabled:
+            self.data["Center"]["static_eye"] = self.eye.tolist()
+        else:
+            self.data["Center"].pop("static_eye", None)
+        self.populate()
+        self.publish()
+        self.draw()
+
+    def smart_align(self):
+        from preview import smart_align
+        self.finish_drag()
+        try:
+            self.read_fields()
+            offsets = smart_align({r: self.data[r] for r in self.modes}, self.screen_width, self.eye)
+        except ValueError as error:
+            self.show_error(error, focus_field=True)
+            return
+        for role, (x, y) in offsets.items():
+            self.data[role].update(x=x, y=y)
+        self.publish()
+        self.populate()
+        self.draw()
+
+    def duplicate(self, callback):
+        try:
+            self.read_fields()
+        except ValueError as error:
+            self.show_error(error, focus_field=True)
+            return
+        callback(self.glass, self.data, self.role, self.screen_width, self.eye)
+
+    def move_gizmo(self, x, y, *, release=False):
+        role = "Center" if self.attached_side() else self.role
+        pane = self.data[role]
+        field = self.gizmo.field
+        _, _, w, h = self.viewport()
+        if field == "pan":
+            values = self.gizmo.update(x, y, (100/w, 100/h), release=release)
+            if self.gizmo.dragged:
+                guides = []
+                previous = (pane["x"], pane["y"])
+                a, b, d, e = self.gizmo.pan_bounds
+                for axis, (lo, hi, span, key) in enumerate(((a, d, w, "x"), (b, e, h, "y"))):
+                    delta = (values[axis]-self.gizmo.initial[axis])*span/100
+                    diff, line = self.snap_axis(axis, (lo+delta, (lo+hi)/2+delta, hi+delta), role)
+                    pane[key] = float(max(-100, min(100, values[axis]+diff*100/span)))
+                    if line is not None:
+                        guides.append((axis, line))
+                if previous != (pane["x"], pane["y"]) or guides != self.guides:
+                    self.guides = guides
+                    self.publish(moved_role=role)
+                    self.draw()
+            return
+        step = {"x": 100/w, "y": -100/h, "depth": 60/h}.get(field, 1)
+        value = self.gizmo.update(x, y, step, release=release)
+        _, _, low, high = PLACEMENT_FIELDS[field]
+        if field == "roll" and not low <= value <= high:
+            value = (value+180) % 360 - 180
+        value = max(low, min(high, value))
+        self.gizmo.value = value
+        if value == pane.get(field, 0):
+            return
+        pane[field] = float(value)
+        if role == self.role and field not in ("x", "y"):
+            self.fields[field][0].set(str(round(value, 8)))
+        self.publish(moved_role=role)
+        self.draw()
 
     def change_source(self, callback):
         try:
@@ -473,7 +704,26 @@ class LayoutEditor:
         self.glass.update_scroll()
         self.glass.reveal(self.error)
 
+    def constrain_position(self, role, pane):
+        from preview import BoundedWorkspace, NEUTRAL, VIEW_HEIGHT, VIEW_WIDTH, placement_group
+        group = placement_group(self.data, role)
+        if group[0] != role:
+            return
+        panes = {r: self.data[r] for r in group if r in self.modes}
+        panes[role] = pane
+        workspace = BoundedWorkspace(panes, self.screen_width)
+        dx, dy, _ = workspace.shifts[0]
+        basis = pane.get("frame_basis", role)
+        depth = PLACEMENT.get(basis, (0, 0, -.16, 0))[2] + pane.get("depth", 0)/100
+        units = self.screen_width * (NEUTRAL[2]-depth) / NEUTRAL[2] / 100
+        pane["x"] = max(-100, min(100, float(pane["x"] + dx/units)))
+        pane["y"] = max(-100, min(100, float(pane["y"] + dy/units * VIEW_WIDTH/VIEW_HEIGHT)))
+
     def publish(self, *, moved_role=None):
+        from preview import sync_frame_sizes
+        sync_frame_sizes(self.data, self.screen_width, self.display)
+        if moved_role is not None:
+            self.constrain_position(moved_role, self.data[moved_role])
         if moved_role is None:
             self.outline_points.clear()
         else:
@@ -493,11 +743,14 @@ class LayoutEditor:
         for button, available in self.source_controls:
             button.state(["!disabled" if available(self.role) else "disabled"])
         if self.attached_side():
-            hint = "Drag a corner to resize. Move the center monitor to reposition the hinged group."
+            hint = "The center handles move and rotate the hinged group. Set this monitor's size under Frame."
         else:
-            hint = "Drag the monitor to move it or a corner to resize. Positive offsets move right and down."
+            hint = "Drag a ring to turn, tilt or roll. Tap, hold or drag a side arrow to move along its axis. Drag the monitor to pan. Set size under Frame."
         self.placement_hint.configure(text=hint)
-        self.angle_hint.configure(text="The hinge sets this monitor's angle. Choose which movements it follows."
+        static = self.data["Center"].get("static_eye") is not None
+        self.resume_tracking.state(["!disabled" if static else "disabled"])
+        self.angle_hint.configure(text="Static mode holds all monitors at the captured aim." if static else
+                                  "The hinge sets this monitor's angle. Choose which movements it follows."
                                   if self.attached_side() else
                                   "Horizontal follows side-to-side head movement. Vertical follows up and down. Turn both off to hold the frame steady.")
         self.windows_hint.configure(text="Refresh rates depend on the selected resolution. Windows positions the virtual home automatically."
@@ -506,9 +759,37 @@ class LayoutEditor:
                                     if "desktop_x" not in self.fields else "The center monitor anchors the Windows desktop at (0, 0)."
                                     if self.role == "Center" else
                                     "X and Y set where the pointer crosses between desktops. Leave blank for automatic placement.")
+        modes = sorted(self.modes[self.role])
+        ratio = resolution_ratio(p["width"], p["height"])
+        filter_resolution = "resolution_ratio" in self.fields and (not self.virtual_home or self.role == self.virtual_home)
+        if self.virtual_home:
+            self.resolution_label.configure(text="Resolution" if filter_resolution else "Frame dimensions")
         for k,(var,field) in self.fields.items():
-            if k == "resolution":
-                field.configure(values=[f"{w} x {h}" for w,h in sorted(self.modes[self.role])])
+            if k == "diagonal_inches":
+                aspect = aspects(p)[1]
+                max_inches = min(self.display.width_mm/aspect, self.display.height_mm) * hypot(1, aspect) / 25.4
+                presets = (10, 13.3, 15.6, 17.3, 19, 21.5, 24, 25, 27, 28, 32, 34, 38, 40, 42, 43, 49, 55, 65, 77, 83, 85)
+                available = {v for v in presets if v <= max_inches}
+                available.add(int(max_inches*10)/10)
+                if "diagonal_inches" in p:
+                    available.add(p["diagonal_inches"])
+                field.configure(values=[f"{v:g}" for v in sorted(available) if v >= 1])
+                self.describe_output()
+                self.update_diagonal(force=True)
+                continue
+            if k == "resolution_ratio":
+                if filter_resolution:
+                    self.resolution_ratio_label.grid()
+                    field.grid()
+                    ratios = {resolution_ratio(w, h) for w, h in modes}
+                    field.configure(values=[*(r for r in RATIOS[1:] if r in ratios), *sorted(ratios.difference(RATIOS))])
+                else:
+                    self.resolution_ratio_label.grid_remove()
+                    field.grid_remove()
+                value = ratio
+            elif k == "resolution":
+                field.configure(values=[f"{w} x {h}" for w,h in modes
+                                        if not filter_resolution or resolution_ratio(w, h) == ratio])
                 value = f"{p['width']} x {p['height']}"
             elif k == "refresh_hz":
                 if self.virtual_home and self.role != self.virtual_home:
@@ -531,18 +812,31 @@ class LayoutEditor:
                     field.grid()
             else:
                 if k == "ratio": field.configure(values=RATIOS)
-                if k in ("x","y","yaw","pitch","roll"):
+                if k in ("x","y","depth","yaw","pitch","roll"):
                     field.configure(state="disabled" if self.attached_side() else "normal")
                 if k in ("desktop_x","desktop_y"): field.configure(state="disabled" if self.role=="Center" else "normal")
-                value = 0 if k in ("desktop_x", "desktop_y") and self.role == "Center" else p[k]
+                value = 0 if k in ("desktop_x", "desktop_y") and self.role == "Center" else p.get(k, 0)
             var.set("" if value is None else value)
+        self.update_offsets(force=True)
 
-    def read_fields(self, *, fit_size=False):
+    def update_offsets(self, *, force=False):
+        self.outline(self.role)
+        center, _ = self.projected_frames[self.role]
+        _, _, w, h = self.viewport()
+        for key, pixel, span in zip(("x", "y"), center, (w, h)):
+            var = self.fields[key][0]
+            if force or var.get() == self.last_offsets.get(key):
+                value = f"{(pixel/span-.5)*100:.4f}".rstrip("0").rstrip(".")
+                self.last_offsets[key] = value
+                var.set(value)
+
+    def read_fields(self, *, select_diagonal=False):
         v = {k:var.get() for k,(var,_) in self.fields.items()}
         p = dict(self.data[self.role])
         for key in PLACEMENT_FIELDS:
-            if key != "scale" or not fit_size:
-                p[key] = placement_value(key, v[key], from_text=True)
+            if key in ("x", "y", "scale"):
+                continue
+            p[key] = placement_value(key, v[key], from_text=True)
         p.update(orbit_horizontal=v["orbit_horizontal"], orbit_vertical=v["orbit_vertical"])
         p["width"],p["height"] = map(int,v["resolution"].split(" x "))
         available = self.modes[self.role].get((p["width"],p["height"]), ())
@@ -559,41 +853,95 @@ class LayoutEditor:
                     raise FieldError(key, f"Enter {label} in whole pixels or leave it blank for automatic placement.") from None
             p["auto_alignment_version"] = 1
         validate(p)
+        diagonal = v["diagonal_inches"]
+        resized = select_diagonal or diagonal != self.last_diagonal
+        if resized:
+            try:
+                inches = float(diagonal.strip().removesuffix("in").strip().replace(",", "."))
+                if not isfinite(inches) or not 1 <= inches <= 500:
+                    raise ValueError
+            except ValueError:
+                raise FieldError("diagonal_inches", "Enter a screen diagonal from 1 to 500 inches.") from None
+            from preview import size_pane_inches
+            visible = {r: self.data[r] for r in self.modes}
+            p = size_pane_inches({**visible, self.role: p}, self.role, self.screen_width, self.eye, self.display, inches)
+        changed_offsets = [k for k in ("x", "y") if v[k] != self.last_offsets[k]]
+        if p != self.data[self.role]:
+            from preview import sync_frame_sizes
+            sync_frame_sizes({**self.data, self.role: p}, self.screen_width, self.display)
+        if changed_offsets and not self.attached_side():
+            from preview import VIEW_WIDTH, VIEW_HEIGHT, project, surface_midpoint, workspace_world
+            group = {r: self.data[r] for r in self.modes}
+            group[self.role] = p
+            surface = workspace_world(group, self.screen_width, self.eye)[self.role]
+            pivot = project(surface_midpoint(surface), self.screen_width)[0]
+            for key, pixel, span in zip(("x", "y"), pivot, (VIEW_WIDTH, VIEW_HEIGHT)):
+                if key in changed_offsets:
+                    target = placement_value(key, v[key], from_text=True)
+                    p[key] = placement_value(key, float(p[key] + target - (pixel/span-.5)*100))
+        if p != self.data[self.role]:
+            self.constrain_position(self.role, p)
         for _, field in self.fields.values():
             field.state(["!invalid"])
         self.error.grid_remove()
         if p != self.data[self.role]:
             self.data[self.role] = p
             self.publish()
+        if resized:
+            self.update_diagonal(force=True)
+            self.describe_output()
+        self.update_offsets(force=True)
 
     def field_change(self, event=None):
-        try: self.read_fields()
+        ratio_field = self.fields.get("resolution_ratio")
+        resolution, resolution_field = self.fields["resolution"]
+        ratio_changed = event is not None and ratio_field is not None and event.widget == ratio_field[1]
+        previous_resolution = resolution.get()
+        if ratio_changed:
+            p = self.data[self.role]
+            w, h = min((size for size in self.modes[self.role] if resolution_ratio(*size) == ratio_field[0].get()),
+                       key=lambda size: (abs(size[1] - p["height"]), abs(size[0] - p["width"]), size))
+            resolution.set(f"{w} x {h}")
+        try:
+            self.read_fields(select_diagonal=event is not None and event.widget == self.fields["diagonal_inches"][1])
         except ValueError as exc:
+            if ratio_changed:
+                resolution.set(previous_resolution)
+                ratio_field[0].set(resolution_ratio(*map(int, previous_resolution.split(" x "))))
             self.show_error(exc)
             return
-        if event is not None and event.widget == self.fields["resolution"][1]:
+        if ratio_changed or (event is not None and event.widget in
+                             (resolution_field, self.fields["orientation"][1], self.fields["ratio"][1])):
             self.populate()
         self.draw()
 
     def best_size(self):
-        from preview import best_pane_scale
+        from preview import best_pane_scale, diagonal_unit, frame_dimensions, size_pane_inches
 
         self.finish_drag()
         try:
-            self.read_fields(fit_size=True)
-            scale = best_pane_scale({r: self.data[r] for r in self.modes},
-                                    self.role, self.modes, self.screen_width, self.eye)
+            self.read_fields()
+            panes = {role: self.data[role] for role in self.modes}
+            pane = panes[self.role]
+            width, height = frame_dimensions(self.role, dict(pane, scale=100), self.screen_width)
+            unit = diagonal_unit(panes, self.role, self.screen_width, self.display)
+            base_inches = hypot(width / pane.get("frame_aspect_factor", 1), height) / unit
+            panes[self.role] = size_pane_inches(panes, self.role, self.screen_width, self.eye, self.display, base_inches)
+            scale = best_pane_scale(panes, self.role, self.modes, self.screen_width, self.eye)
             if scale is None:
                 raise ValueError("No size fits here. Move the monitor or adjust its angle and try again.")
         except ValueError as exc:
             self.show_error(exc, focus_field=True)
             return
-        self.data[self.role]["scale"] = scale
-        self.fields["scale"][0].set(f"{scale:g}")
+        inches = base_inches * scale / 100
+        self.data[self.role] = size_pane_inches(self.data, self.role, self.screen_width, self.eye, self.display, inches)
         self.publish()
+        self.populate()
         self.draw()
 
     def select(self, role):
+        self.cancel_drag()
+        self.gizmo.highlight(None)
         try: self.read_fields()
         except ValueError as exc:
             self.selected.set(self.role)
@@ -608,23 +956,37 @@ class LayoutEditor:
         return 0, 0, max(1,self.canvas.winfo_width()), max(1,self.canvas.winfo_height())
 
     def attached_side(self):
-        return self.role in ("Left", "Right") and self.data["Center"].get("hinged_sides", False)
+        return hinged_side(self.data, self.role)
 
     def outline(self, role, values=None):
-        from preview import placement_group, workspace_world, project, VIEW_WIDTH, VIEW_HEIGHT
+        import numpy as np
+        from preview import workspace_world, project, surface_columns, VIEW_WIDTH, VIEW_HEIGHT
         _,_,w,h = self.viewport()
         factor = (w/VIEW_WIDTH,h/VIEW_HEIGHT)
         if values is not None:
-            panes = {r: self.data[r] for r in placement_group(self.data, role) if r in self.modes}
+            panes = {r: self.data[r] for r in self.modes}
             world = workspace_world({**panes, role: values}, self.screen_width, self.eye)
             return project(world[role], self.screen_width).astype(float) * factor
         if self.outline_size != (w,h):
             self.outline_points.clear()
             self.outline_size = (w,h)
         if role not in self.outline_points:
-            panes = {r: self.data[r] for r in self.modes if r not in self.outline_points}
+            panes = {r: self.data[r] for r in self.modes}
             world = workspace_world(panes, self.screen_width, self.eye)
-            self.outline_points.update({r: project(q,self.screen_width).astype(float)*factor for r,q in world.items()})
+            for r, q in world.items():
+                if r in self.outline_points:
+                    continue
+                self.outline_points[r] = project(q,self.screen_width).astype(float)*factor
+                columns = surface_columns(q)
+                # Use the tangent and the vertical edge at the surface midpoint,
+                # including the center of the arc on curved monitors.
+                mid = len(columns)//2
+                middle = columns.mean(axis=0) if len(columns) == 2 else columns[mid]
+                pivot = middle.mean(axis=0)
+                right = (columns[min(mid+1,len(columns)-1)]-columns[mid-1]).mean(axis=0)
+                points = project(np.array([pivot, pivot+right*.01, pivot+(middle[1]-middle[0])*.01]),
+                                 self.screen_width).astype(float)*factor
+                self.projected_frames[r] = points[0], points[1:]-points[0]
         return self.outline_points[role]
 
     def quad(self, role, values=None):
@@ -649,7 +1011,6 @@ class LayoutEditor:
             self.grid_size = (w,h)
         if not hasattr(self, "outlines"):
             self.outlines = {r: c.create_polygon(0,0,0,0,0,0,fill="") for r in self.modes}
-            self.handles = [c.create_rectangle(0,0,0,0,fill=self.selection_color,outline=self.handle_border) for _ in range(4)]
             self.guide_lines = [c.create_line(0,0,0,0,fill=self.selection_color,dash=(4,3)) for _ in range(2)]
         for role, outline in self.outlines.items():
             active = role == self.role
@@ -660,14 +1021,14 @@ class LayoutEditor:
                 c.coords(self.close_buttons[role],
                          max(self.close_size, min(w, x - self.close_inset)),
                          max(0, min(h - self.close_size, y + self.close_inset)))
-            if active:
-                for item,(x,y) in zip(self.handles,self.quad(role)):
-                    c.coords(item,x-6,y-6,x+6,y+6)
         for role in self.modes:
             c.tag_raise(self.outlines[role])
         c.tag_raise(self.outlines[self.role])
-        for item in self.handles:
-            c.tag_raise(item)
+        bounds = self.geometry(self.role)
+        center, directions = self.projected_frames[self.role]
+        self.gizmo.draw(center, bounds, self.viewport(), directions)
+        self.update_offsets()
+        self.update_diagonal()
         for axis,item in enumerate(self.guide_lines):
             pos = dict(self.guides).get(axis)
             c.itemconfigure(item,state="hidden" if pos is None else "normal")
@@ -676,20 +1037,39 @@ class LayoutEditor:
                 c.tag_raise(item)
 
     def press(self,event):
+        # Catcher and canvas presses must never leave two pointer timers alive.
+        if self.drag is not None or self.gizmo.gesture is not None:
+            self.finish_drag()
         c = self.canvas
         x,y = event.x,event.y
         import cv2
         import numpy as np
-        selected = self.quad(self.role)
-        corner = next((i for i,(u,v) in enumerate(selected) if abs(x-u)<=10 and abs(y-v)<=10), None)
-        role = self.role if corner is not None else next((r for r in (self.role, *(r for r in reversed(self.modes) if r != self.role))
+        target = self.gizmo.hit(x, y)
+        if target:
+            try:
+                self.read_fields()
+            except ValueError as error:
+                self.show_error(error, focus_field=True)
+                return
+            role = "Center" if self.attached_side() else self.role
+            if target[0] == "pan":
+                self.gizmo.pan_bounds = self.geometry(role)
+                value = (self.data[role]["x"], self.data[role]["y"])
+            else:
+                value = self.data[role].get(target[0], 0)
+            self.gizmo.begin(target, x, y, value)
+            c.focus_set()
+            c.configure(cursor="fleur" if target[0] == "pan" else "crosshair")
+            self.drag_timer = c.after(15, self.follow_pointer)
+            return
+        role = next((r for r in (self.role, *(r for r in reversed(self.modes) if r != self.role))
             if cv2.pointPolygonTest(self.outline(r).astype(np.float32), (float(x),float(y)),False)>=0),None)
         if role is None or not self.select(role): return
-        if corner is None and self.attached_side(): return
+        if self.attached_side(): return
         c.focus_set()
-        self.drag = (x,y,self.geometry(role),dict(self.data[role]),corner,self.quad(role))
+        self.drag = (x,y,self.geometry(role),dict(self.data[role]))
         self.last_point = (x,y)
-        c.configure(cursor="sizing" if corner is not None else "fleur")
+        c.configure(cursor="fleur")
         self.drag_timer = c.after(15, self.follow_pointer)
 
     def follow_pointer(self):
@@ -697,23 +1077,26 @@ class LayoutEditor:
         # Sample the desktop pointer through the whole gesture, including release.
         import win32api
         self.drag_timer = None
-        if not self.drag:
+        if not self.drag and self.gizmo.gesture is None:
             return
         x,y = win32api.GetCursorPos()
-        self.move_to(x-self.canvas.winfo_rootx(), y-self.canvas.winfo_rooty())
+        x, y = x-self.canvas.winfo_rootx(), y-self.canvas.winfo_rooty()
         if win32api.GetAsyncKeyState(1) & 0x8000:
+            self.move_to(x, y)
             self.drag_timer = self.canvas.after(15, self.follow_pointer)
         else:
+            self.end_move(x, y)
             self.finish_drag()
 
-    def snap_axis(self,axis,anchors):
+    def snap_axis(self,axis,anchors,active_role=None):
         if not self.snap.get(): return 0,None
         l,t,w,h = self.viewport()
         origin,span = (l,w) if axis==0 else (t,h)
         targets = [origin+i*span/20 for i in range(21)]
+        active_role = active_role or self.role
         for role in self.modes:
-            if role == self.role: continue
-            if self.role == "Center" and role in ("Left", "Right") and self.data["Center"].get("hinged_sides"):
+            if role == active_role: continue
+            if active_role == "Center" and hinged_side(self.data, role):
                 continue
             box = self.geometry(role)
             lo,hi = box[axis],box[axis+2]
@@ -724,76 +1107,56 @@ class LayoutEditor:
     def move(self,event):
         self.move_to(event.x_root-self.canvas.winfo_rootx(),event.y_root-self.canvas.winfo_rooty())
 
+    def hover(self, event):
+        if not self.drag and self.gizmo.gesture is None:
+            self.gizmo.highlight(self.gizmo.hit(event.x, event.y))
+
     def move_to(self, pointer_x, pointer_y):
+        if self.gizmo.gesture is not None:
+            self.move_gizmo(pointer_x, pointer_y)
+            return
         if not self.drag: return
         if self.last_point == (pointer_x,pointer_y): return
         self.last_point = (pointer_x,pointer_y)
-        x,y,(a,b,d,e),p,corner,quad = self.drag
+        x,y,(a,b,d,e),p = self.drag
         _,_,w,h = self.viewport()
         dx,dy = pointer_x-x,pointer_y-y
         cx,cy = (a+d)/2,(b+e)/2
         out = self.data[self.role]
         self.guides = []
-        if corner is not None:
-            import numpy as np
-            anchor = (corner+2)%4
-            target = quad[corner] + (dx,dy)
-            # Keep the original corner on the opposite side fixed, including on a tilted pane.
-            candidates = []
-            for axis in (0,1):
-                diff,line = self.snap_axis(axis,[target[axis]])
-                if line is not None: candidates.append((abs(diff),axis,line))
-            if candidates:
-                _,axis,line = min(candidates)
-                target[axis] = line
-                self.guides.append((axis,line))
-            def points(v):
-                q = self.quad(self.role,dict(p,x=v[0],y=v[1],scale=v[2]))
-                return np.r_[q[anchor]*16, q[corner]]
-            desired = np.r_[quad[anchor]*16,target]
-            if self.attached_side():
-                scale = out["scale"]
-                for _ in range(4):
-                    q = self.quad(self.role, dict(p, scale=scale))[corner]
-                    slope = (self.quad(self.role, dict(p, scale=scale+.05))[corner] - q) / .05
-                    step = np.dot(target-q, slope) / max(np.dot(slope, slope), 1e-9)
-                    scale = float(np.clip(scale+step, MIN_SCALE, MAX_SCALE))
-                    if abs(step) < .001: break
-                out["scale"] = scale
-                self.fields["scale"][0].set(f"{scale:.4f}")
-                self.publish(moved_role=self.role)
-                self.draw()
-                return
-            v = np.array([out[k] for k in ("x","y","scale")],dtype=float)
-            for _ in range(4):
-                at = points(v)
-                jac = np.column_stack([(points(v+step)-at)/.05 for step in np.eye(3)*.05])
-                change = np.linalg.lstsq(jac,desired-at,rcond=None)[0]
-                v = np.clip(v+change,[-100,-100,MIN_SCALE],[100,100,MAX_SCALE])
-                if np.linalg.norm(change)<.001: break
-            out.update(zip(("x","y","scale"),map(float,v)))
-        else:
-            for axis,anchors in enumerate(((a+dx,cx+dx,d+dx),(b+dy,cy+dy,e+dy))):
-                diff,target = self.snap_axis(axis,anchors)
-                if axis==0: dx+=diff
-                else: dy+=diff
-                if target is not None:self.guides.append((axis,target))
-            out["x"] = max(-100,min(100,p["x"]+100*dx/w))
-            out["y"] = max(-100,min(100,p["y"]+100*dy/h))
+        for axis,anchors in enumerate(((a+dx,cx+dx,d+dx),(b+dy,cy+dy,e+dy))):
+            diff,target = self.snap_axis(axis,anchors)
+            if axis==0: dx+=diff
+            else: dy+=diff
+            if target is not None:self.guides.append((axis,target))
+        out["x"] = float(max(-100,min(100,p["x"]+100*dx/w)))
+        out["y"] = float(max(-100,min(100,p["y"]+100*dy/h)))
         self.publish(moved_role=self.role)
-        for key in ("x","y","scale"): self.fields[key][0].set(f"{out[key]:.4f}".rstrip("0").rstrip("."))
         self.draw()
 
     def release(self,event):
-        self.move(event)
+        self.end_move(event.x_root-self.canvas.winfo_rootx(), event.y_root-self.canvas.winfo_rooty())
         self.finish_drag()
 
-    def finish_drag(self):
+    def end_move(self, x, y):
+        if self.gizmo.gesture is not None:
+            self.move_gizmo(x, y, release=True)
+        else:
+            self.move_to(x, y)
+
+    def cancel_drag(self, event=None):
+        if event is not None and event.widget is not self.canvas:
+            return
         if self.drag_timer is not None:
             self.canvas.after_cancel(self.drag_timer)
             self.drag_timer = None
         self.drag = None
+        self.gizmo.gesture = None
         self.guides = []
+
+    def finish_drag(self):
+        self.cancel_drag()
+        self.gizmo.highlight(None)
         self.canvas.configure(cursor="")
         self.draw()
 
@@ -809,7 +1172,8 @@ class LayoutEditor:
 
 def edit(parent, settings, resolutions, apply, screen_width, output_area, bridge,
          position, projector, on_move, *, add_monitor=None, remove_monitor=None, window_zones=False,
-         initial_role="Center", initial_tab=None, source_actions=(), source_status=None, virtual_home=None):
+         initial_role="Center", initial_tab=None, source_actions=(), source_status=None, virtual_home=None,
+         duplicate_monitor=None, physical_display=None):
     import win32gui, win32con
     # Color-keyed pixels pass mouse input through on Windows. A second, nearly
     # transparent input surface receives drags in the open interiors of panes.
@@ -836,7 +1200,8 @@ def edit(parent, settings, resolutions, apply, screen_width, output_area, bridge
             add_monitor, remove_monitor, window_zones, initial_role=initial_role, initial_tab=initial_tab,
             source_actions=[(label, lambda role, callback=callback: choose_source(callback, role), available)
                             for label, callback, available in source_actions],
-            source_status=source_status, virtual_home=virtual_home)
+            source_status=source_status, virtual_home=virtual_home, duplicate_monitor=duplicate_monitor,
+            physical_display=physical_display)
         dialog.configure(bg="#fe00fd")
         owner = projector
         for window in (catcher,dialog):
@@ -848,7 +1213,7 @@ def edit(parent, settings, resolutions, apply, screen_width, output_area, bridge
             win32gui.SetWindowLong(hwnd, win32con.GWL_HWNDPARENT, owner)
             win32gui.SetWindowPos(hwnd,win32con.HWND_TOPMOST,l,t,r-l,b-t,win32con.SWP_SHOWWINDOW)
             owner = hwnd
-        for sequence,handler in (("<ButtonPress-1>",editor.press),
+        for sequence,handler in (("<Motion>",editor.hover), ("<ButtonPress-1>",editor.press),
                                  ("<ButtonRelease-1>",editor.release)):
             catcher.bind(sequence,handler)
         catcher.bind("<Escape>",lambda _:dialog.destroy())

@@ -19,7 +19,10 @@ if (!([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Princip
     throw 'Installer qualification requires an elevated disposable test machine.'
 }
 $shortcuts = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'VRM Workspace'
-foreach ($path in @($app, $profile, $registry, $owned, $shortcuts)) {
+$signInTask = 'VRM Workspace - ' + $identity.User.Value
+if (Get-ScheduledTask -TaskName $signInTask -ErrorAction SilentlyContinue) { throw 'Existing VRM sign-in task.' }
+$startupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'VRM.lnk'
+foreach ($path in @($app, $profile, $registry, $owned, $shortcuts, $startupLink)) {
     if (Test-Path -LiteralPath $path) { throw "Disposable machine already has VRM state at $path." }
 }
 function Invoke-Setup([string]$Executable, [string]$Log) {
@@ -51,6 +54,31 @@ try {
     & $python -IsB (Join-Path $PSScriptRoot 'smoke.py') $app
     if ($LASTEXITCODE -ne 0) { throw 'Installed runtime smoke test failed.' }
     $result.steps.install = 'passed'
+    # Exercise the installed Settings backend with the previous release's shortcut.
+    $link = $shell.CreateShortcut($startupLink)
+    $link.TargetPath = Join-Path $app 'python\pythonw.exe'
+    $link.Arguments = '-E -s -B "' + (Join-Path $app 'prototypes\webcam\workspace.py') + '"'
+    $link.Save()
+    $startupCheck = @'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]) / "prototypes/webcam"))
+import windows_startup as startup
+assert startup.enabled()
+startup.migrate_legacy()
+assert startup.enabled() and not startup.legacy_shortcut().exists()
+startup.set_enabled(False)
+assert not startup.enabled()
+startup.set_enabled(True)
+'@
+    $startupCheck | & $python -IsB - $app
+    if ($LASTEXITCODE -ne 0) { throw 'Installed startup migration or toggle failed.' }
+    $task = Get-ScheduledTask -TaskName $signInTask
+    if ($task.Principal.LogonType -ne 'Interactive' -or $task.Principal.RunLevel -ne 'Limited' -or
+        $task.Triggers.Count -ne 1 -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or
+        $task.Triggers[0].Delay -or $task.Actions[0].Execute -ne $link.TargetPath -or
+        $task.Actions[0].Arguments -ne ($link.Arguments + ' --sign-in')) { throw 'Incorrect installed sign-in task.' }
+    $result.steps.sign_in = 'passed'
     # Prove that reinstalling replaces a damaged shipped file and preserves user settings.
     New-Item -ItemType Directory -Force -Path $profile | Out-Null
     $settings = Join-Path $profile 'monitors.json'
@@ -92,6 +120,25 @@ try {
             }
             $result.steps.approved_driver_publisher = $cert.Thumbprint
         }
+        & $helper install-service-owned
+        if ($LASTEXITCODE -ne 0) { throw "Display service installation failed ($LASTEXITCODE)." }
+        $service = Get-CimInstance Win32_Service -Filter "Name='VrmDisplayAdapters'"
+        if (!$service -or $service.StartMode -ne 'Manual' -or $service.State -ne 'Stopped') {
+            throw 'Expected an idle demand-start display service.'
+        }
+        # Exercise the SCM entry point without touching a device. Service starts with
+        # missing session arguments must return ERROR_INVALID_PARAMETER (87).
+        & sc.exe start VrmDisplayAdapters | Out-Null
+        $deadline = [datetime]::UtcNow.AddSeconds(15)
+        do {
+            $service = Get-CimInstance Win32_Service -Filter "Name='VrmDisplayAdapters'"
+            if ($service.State -eq 'Stopped' -and $service.ServiceSpecificExitCode -eq 87) { break }
+            Start-Sleep -Milliseconds 150
+        } while ([datetime]::UtcNow -lt $deadline)
+        if ($service.State -ne 'Stopped' -or $service.ServiceSpecificExitCode -ne 87) {
+            throw 'The installed service did not reject an invalid session.'
+        }
+        $result.steps.display_service = 'passed'
         foreach ($pass in @('provision', 'repeat_provision')) {
             $deviceSetup = Start-Process -FilePath $helper -ArgumentList 'provision-center' -PassThru -WindowStyle Hidden
             if (!$deviceSetup.WaitForExit(180000)) {
@@ -114,6 +161,10 @@ try {
         }
     }
     Invoke-Setup $uninstaller (Join-Path $release 'uninstall.log')
+    if (Get-ScheduledTask -TaskName $signInTask -ErrorAction SilentlyContinue) { throw 'Uninstall left the VRM sign-in task.' }
+    if (Get-Service -Name VrmDisplayAdapters -ErrorAction SilentlyContinue) {
+        throw 'Uninstall left the VRM display service registered.'
+    }
     if ((Test-Path -LiteralPath $registry) -or (Test-Path -LiteralPath $python) -or (Test-Path -LiteralPath $shortcuts) -or
         (Get-FileHash -LiteralPath $settings).Hash -ne $settingsHash) { throw 'Uninstall postconditions failed.' }
     $result.steps.uninstall = 'passed'

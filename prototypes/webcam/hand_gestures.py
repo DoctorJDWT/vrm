@@ -283,6 +283,8 @@ class HandWorker:
     def __init__(self, bridge, mirrored):
         self.bridge, self.mirrored = bridge, mirrored
         self.frame = None
+        self.frame_lock = threading.Lock()
+        self.generation = 0
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.worker = threading.Thread(target=self.run, daemon=True)
@@ -290,15 +292,19 @@ class HandWorker:
 
     def offer(self, frame):
         if self.bridge.hand_enabled():
-            self.frame = (time.monotonic(), frame)
+            with self.frame_lock:
+                self.frame = (time.monotonic(), frame)
             self.wake.set()
         else:
             self.clear_frame()
 
     def clear_frame(self):
-        if self.frame is not None:
+        with self.frame_lock:
+            if self.frame is None:
+                return
             self.frame = None
-            self.wake.set()
+            self.generation += 1
+        self.wake.set()
 
     def run(self):
         detector = None
@@ -306,10 +312,18 @@ class HandWorker:
         seen = 0.
         retry_at = 0.
         retry_delay = self.INITIAL_RETRY
+        generation = self.generation
         while not self.stop.is_set():
             self.wake.wait(.25)
             self.wake.clear()
-            sample = self.frame
+            with self.frame_lock:
+                sample = self.frame
+                current_generation = self.generation
+            if generation != current_generation:
+                if detector is not None:
+                    detector.reset()
+                generation = current_generation
+                seen = 0.
             if sample is None:
                 if detector:
                     detector.reset()
@@ -339,7 +353,12 @@ class HandWorker:
                         continue
                     else:
                         detector.reset()
-                    self.publish(READY, *pose, stamp=stamp)
+                    # A disconnect/disable can invalidate an in-flight inference.
+                    # Newer frames alone do not invalidate it: that would starve a
+                    # detector running more slowly than the camera.
+                    with self.frame_lock:
+                        if generation == self.generation and time.monotonic() - stamp < .25:
+                            self.publish(READY, *pose, stamp=stamp)
             except (cv2.error, OSError, ValueError) as error:
                 print(f"Hand tracking unavailable: {error}", file=sys.stderr, flush=True)
                 self.publish(UNAVAILABLE)

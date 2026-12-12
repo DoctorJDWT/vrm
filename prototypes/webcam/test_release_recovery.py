@@ -73,6 +73,124 @@ class ReleaseRecovery(unittest.TestCase):
             recovery.restore(fake)
         self.assertTrue(self.path.is_file())
 
+    def test_restore_reapplies_saved_width_after_windows_resets_mode(self):
+        self.snapshot()
+        fake = self.fake_session({})
+        active = {"DISPLAY7": {"Flags": 1}}
+        fake.displays.side_effect = [active] * 4
+        wrong = SimpleNamespace(**vars(self.physical))
+        wrong.PelsWidth = 1280
+        with patch.object(recovery.time, "sleep"), patch.object(recovery.win32api, "EnumDisplaySettings",
+                side_effect=[SimpleNamespace(), wrong, SimpleNamespace(), self.physical]):
+            recovery.restore(fake)
+        self.assertEqual(fake.restore_session.call_count, 2)
+        self.assertTrue(fake.restore_session.call_args.args[1].Fields & recovery.win32con.DM_PELSWIDTH)
+        self.assertFalse(self.path.exists())
+
+    def test_owned_virtual_output_reappears_without_outer_snapshot(self):
+        self.snapshot()
+        fake = self.fake_session({})
+        active = {"DISPLAY7": {"Flags": 1}}
+        changed = {**active, "new-center": {"Flags": 0}}
+        fake.displays.side_effect = [active, changed, changed, active]
+        with patch.object(recovery.time, "sleep"):
+            recovery.restore(fake)
+        self.assertEqual(set(fake.restore_session.call_args.args[2]), {"new-center"})
+        self.assertFalse(self.path.exists())
+
+    def test_permanent_mode_mismatch_reports_dimensions_and_keeps_snapshot(self):
+        self.snapshot()
+        active = {"DISPLAY7": {"Flags": 1}}
+        fake = self.fake_session(active)
+        self.physical.PelsWidth = 1280
+        with patch.object(recovery, "RESTORE_TIMEOUT", 0), self.assertRaisesRegex(
+                recovery.DisplayTransitionError, "PelsWidth.*expected 1920, got 1280"):
+            recovery.restore(fake)
+        self.assertTrue(self.path.exists())
+
+    def test_new_physical_side_is_preserved_while_owned_source_is_removed(self):
+        self.snapshot()
+        active = {"DISPLAY7": {"Flags": 1}, "side": {"Flags": 0}}
+        fake = self.fake_session({})
+        fake.adapters.return_value.append(SimpleNamespace(DeviceName="side", DeviceKey="side", DeviceString="GPU"))
+        fake.displays.side_effect = [{**active, "new-center": {"Flags": 0}}, active]
+        recovery.restore(fake)
+        self.assertEqual(set(fake.restore_session.call_args.args[2]), {"new-center"})
+        self.assertFalse(self.path.exists())
+
+    def test_stale_snapshot_accepts_new_physical_only_arrangement(self):
+        self.snapshot()
+        fake = self.fake_session({"DISPLAY7": {"Flags": 1}, "side": {"Flags": 0}})
+        fake.adapters.return_value.append(SimpleNamespace(DeviceName="side", DeviceKey="side",
+                                                            DeviceString="Physical GPU"))
+        recovery.restore(fake)
+        fake.restore_session.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_recovery_detaches_side_monitors_reactivated_during_adapter_setup(self):
+        self.snapshot()
+        recovery.physical_path().write_text(json.dumps({"displays": [
+            {"monitor": "monitor-interface", "primary": True}, {"monitor": "side-id", "primary": False}]}))
+        fake = self.fake_session({"DISPLAY7": {"Flags": 1}, "side": {"Flags": 0}, "new-source": {}})
+        fake.adapters.return_value.append(SimpleNamespace(DeviceName="side", DeviceKey="side",
+                                                            DeviceString="Physical GPU"))
+        with patch.object(recovery, "monitor_id", side_effect=lambda name: "side-id" if name == "side" else "monitor-interface"):
+            recovery.restore(fake)
+        self.assertEqual(set(fake.restore_session.call_args.args[2]), {"side", "new-source"})
+        self.assertFalse(self.path.exists())
+        self.assertTrue(recovery.physical_path().exists())
+
+    def test_extra_physical_displays_are_saved_and_restored_on_failure(self):
+        fake = Mock()
+        fake.virtual_groups.return_value = {}
+        active = {"primary": {"Flags": 1}, "side": {"Flags": 0}}
+        fake.displays.side_effect = [active, {"primary": {"Flags": 1}}, active]
+        fake.adapters.return_value = [SimpleNamespace(DeviceName=name, DeviceKey=name) for name in active]
+        modes = {name: SimpleNamespace(**vars(self.physical)) for name in active}
+        modes["side"].Position_x = 1920
+        with patch.object(recovery, "monitor_id", side_effect=lambda name: name), \
+             patch.object(recovery.win32api, "EnumDisplaySettings",
+                          side_effect=lambda name, index: SimpleNamespace(**vars(modes[name]))):
+            with self.assertRaisesRegex(RuntimeError, "workspace failed"):
+                with recovery.isolate_physical_displays(fake):
+                    self.assertTrue(recovery.physical_path().exists())
+                    fake.detach.assert_called_once_with("side")
+                    raise RuntimeError("workspace failed")
+        self.assertFalse(recovery.physical_path().exists())
+        self.assertEqual(fake.commit.call_count, 2)
+        self.assertEqual([(call.args[0], call.args[1].Position_x, call.args[2])
+                          for call in fake.stage.call_args_list], [("primary", 0, True), ("side", 1920, False)])
+
+    def test_monitor_identity_uses_attached_target(self):
+        # GDI may enumerate inactive targets before the actual attached monitor.
+        self.mocks.close()
+        with patch.object(recovery.win32api, "EnumDisplayDevices", side_effect=[
+            SimpleNamespace(StateFlags=2, DeviceID="inactive"),
+            SimpleNamespace(StateFlags=3, DeviceID="ACTIVE"),
+        ]):
+            self.assertEqual(recovery.monitor_id("DISPLAY3"), "active")
+
+    def test_preferred_physical_output_becomes_temporary_primary(self):
+        recovery.PATH.with_name("physical-output.json").write_text(json.dumps("tv"))
+        fake = Mock()
+        fake.virtual_groups.return_value = {}
+        active = {"primary": {"Flags": 1}, "tv": {"Flags": 0}}
+        fake.displays.side_effect = [active, {"tv": {"Flags": 1}}, active]
+        fake.adapters.return_value = [SimpleNamespace(DeviceName=name, DeviceKey=name) for name in active]
+        modes = {name: SimpleNamespace(**vars(self.physical)) for name in active}
+        modes["tv"].Position_x = 1920
+        with patch.object(recovery, "monitor_id", side_effect=lambda name: name), \
+             patch.object(recovery.win32api, "EnumDisplaySettings",
+                          side_effect=lambda name, index: SimpleNamespace(**vars(modes[name]))):
+            with recovery.isolate_physical_displays(fake):
+                record = json.loads(recovery.physical_path().read_text())
+                self.assertEqual(record["output"], "tv")
+                fake.detach.assert_called_once_with("primary")
+                self.assertEqual(fake.stage.call_args.args[0], "tv")
+                self.assertEqual(fake.stage.call_args.args[1].Position_x, 0)
+                self.assertTrue(fake.stage.call_args.args[2])
+        self.assertFalse(recovery.physical_path().exists())
+
     def test_failed_login_rearms_recovery_and_successful_retry_clears_it(self):
         self.snapshot()
         self.login.reset_mock()
@@ -84,7 +202,7 @@ class ReleaseRecovery(unittest.TestCase):
         adapters = self.mocks.enter_context(patch.object(session, "adapters", side_effect=[[], fake.adapters()]))
         for name in ("virtual_groups", "persistent_groups", "displays", "restore_session"):
             self.mocks.enter_context(patch.object(session, name, getattr(fake, name)))
-        with self.assertRaisesRegex(RuntimeError, "Reconnect"):
+        with patch.object(recovery, "RESTORE_TIMEOUT", 0), self.assertRaisesRegex(RuntimeError, "Reconnect"):
             session.launch()
         self.assertTrue(self.path.exists())
         self.login.assert_called_once_with(True)
@@ -212,11 +330,11 @@ class FirstRun(unittest.TestCase):
         self.restore = mocks.enter_context(patch.object(recovery, "restore"))
         self.elevate = mocks.enter_context(patch.object(workspace.shell, "ShellExecuteEx"))
 
-    def test_camera_failure_precedes_elevation_and_topology_changes(self):
-        self.preflight({})
-        self.camera.return_value.returncode = 1
-        with self.assertRaisesRegex(RuntimeError, "camera"):
-            workspace.first_run()
+    def test_first_run_does_not_require_camera(self):
+        self.preflight({name: [name] for name in ("original", "left", "right", "four", "five", "six")})
+        workspace.first_run()
+        self.camera.assert_called_once()
+        self.assertEqual(self.camera.call_args.args[0][-1], "verify-sides")
         self.journal.assert_not_called()
         self.elevate.assert_not_called()
 
@@ -229,7 +347,7 @@ class FirstRun(unittest.TestCase):
 
     def test_enumerated_adapter_requiring_restart_leaves_desktop_alone(self):
         self.preflight({name: [name] for name in ("original", "left", "right", "four", "five", "six")})
-        self.camera.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=3010)]
+        self.camera.return_value.returncode = 3010
         with self.assertRaisesRegex(RuntimeError, "restart"):
             workspace.first_run()
         self.elevate.assert_not_called()

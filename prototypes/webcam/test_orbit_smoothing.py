@@ -9,6 +9,98 @@ from preview import (BoundedWorkspace, CURVE_SEGMENTS, NEUTRAL, OrbitSmoother, b
                      surface_overlap, workspace_world, VIEW_WIDTH, VIEW_HEIGHT)
 
 
+class ManualViewerTests(unittest.TestCase):
+    def test_measurements_and_all_monitor_normals(self):
+        from settings_pages import manual_viewer_eye
+
+        eye = manual_viewer_eye(180, -35, 20)
+        self.assertEqual(eye, [-.35, -.2, 1.8])
+        panes = settings.defaults()
+        panes["Center"].update(static_eye=eye, manual_eye=True, hinged_sides=True)
+        panes["Left"].update(yaw=35, orbit_horizontal=False)
+        panes["Right"].update(pitch=25, orbit_vertical=False)
+        workspace = BoundedWorkspace(panes, .7)
+        first = workspace.at(NEUTRAL)
+        second = workspace.at(NEUTRAL + [.1, .1, .1])
+        for role, quad in first.items():
+            normal = np.cross(quad[1]-quad[0], quad[3]-quad[0])
+            direction = np.asarray(eye) - quad.mean(axis=0)
+            np.testing.assert_allclose(normal/np.linalg.norm(normal), direction/np.linalg.norm(direction), atol=1e-9)
+            np.testing.assert_array_equal(quad, second[role])
+            self.assertLessEqual(workspace.overflow(first, (role,)), 1e-9)
+        self.assertTrue(settings.layout_snapshot(panes, panes)["Center"]["manual_eye"])
+
+    def test_invalid_measurements(self):
+        from settings_pages import manual_viewer_eye
+
+        for values in ((0, 0, 0), (100, "nan", 0), (100, 0, "inf")):
+            with self.assertRaises(ValueError):
+                manual_viewer_eye(*values)
+
+
+class StaticStreamTests(unittest.TestCase):
+    def test_tide_vault_tracks_live_eye_with_pinned_panes(self):
+        import io
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from preview import stream_pose
+        from physical_display import PhysicalDisplay
+
+        panes = settings.defaults()
+        panes["Center"]["static_eye"] = [.14, -.03, .78]
+        tracker, output = Mock(), Mock()
+        output.buffer = io.BytesIO()
+        lean = NEUTRAL + [.12, -.05, -.10]
+        tracker.latest = (NEUTRAL, "Tracking")
+        tracker.worker.is_alive.side_effect = [True, True, False]
+
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "monitors.json"
+            settings.save(panes, destination=profile)
+            settings.save({"scene": "tide-vault"}, destination=profile.with_name("live-wallpaper.json"))
+            display = PhysicalDisplay("test-panel", "Rear display", 1420, 800, "reported")
+            settings.save({display.identity: display.inches * 1.05}, destination=profile.with_name("screen-calibration.json"))
+            with (patch.object(settings, "PATH", profile), patch("physical_display.detect", return_value=display),
+                  patch.dict(os.environ, {"VRM_SCENE_POSE": "1", "VRM_SCENE_OUTPUT": "rear"}, clear=True),
+                  patch("sys.stdout", output), patch("win32event.WaitForMultipleObjects",
+                  side_effect=lambda *_: setattr(tracker, "latest", (lean, "Tracking")))):
+                stream_pose(tracker, .7)
+        packets = np.frombuffer(output.buffer.getvalue(), dtype="<f4").reshape(2, -1)
+        np.testing.assert_array_equal(packets[0, :-4], packets[1, :-4])
+        expected_width = 1.42 * 1.05
+        np.testing.assert_allclose(packets[:, -4:], [[*NEUTRAL, expected_width], [*lean, expected_width]])
+        self.assertTrue(all(call.args == ("tracking",) for call in tracker.set_camera_mode.call_args_list))
+
+    def test_head_motion_sends_only_one_static_packet(self):
+        import json
+        import os
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from preview import stream_pose
+
+        panes = settings.defaults()
+        panes["Center"].update(static_eye=[.14, -.03, .78], hinged_sides=True)
+        tracker, output = Mock(), Mock()
+        tracker.latest = (NEUTRAL, "Tracking")
+        tracker.worker.is_alive.side_effect = [True, True, True, False]
+
+        def move(*_):
+            tracker.latest = (tracker.latest[0] + [.02, 0, 0], "Tracking")
+
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / "monitors.json"
+            settings.save(panes, destination=profile)
+            env = {"VRM_POSE_PROFILE": str(profile), "VRM_START_LAYOUT": json.dumps(panes),
+                   "VRM_START_LAYOUT_STAMP": str(profile.stat().st_mtime_ns)}
+            with (patch.dict(os.environ, env, clear=True), patch("sys.stdout", output),
+                  patch("win32event.WaitForMultipleObjects", side_effect=move)):
+                stream_pose(tracker, .70)
+        output.buffer.write.assert_called_once()
+
+
 class BestSizeTests(unittest.TestCase):
     def test_screen_edge_limits_scale_at_the_existing_pivot(self):
         panes = settings.defaults()
@@ -142,6 +234,32 @@ class CurvatureTests(unittest.TestCase):
 
 
 class OrbitSmoothingTests(unittest.TestCase):
+    def test_vertical_pan_stops_at_output_edge_without_changing_pivot_depth(self):
+        for scale in (100, 300):
+            panes = settings.defaults(("Center",))
+            panes["Center"].update(depth=8, curvature=35, pitch=8, scale=scale)
+            centers = []
+            for offset in (-45, 0, 45):
+                panes["Center"]["y"] = offset
+                world = workspace_world(panes, .70, NEUTRAL)
+                projected = project(world["Center"], .70)
+                self.assertTrue(np.all(projected >= 0))
+                self.assertTrue(np.all(projected <= (VIEW_WIDTH, VIEW_HEIGHT)))
+                centers.append(surface_midpoint(world["Center"])[0])
+            centers = np.array(centers)
+            np.testing.assert_allclose(centers[:, 2], centers[1, 2], atol=1e-12)
+            travel = np.diff(project(centers, .70)[:, 1])
+            self.assertTrue(np.all((travel >= 0) & (travel < .45*VIEW_HEIGHT)))
+
+    def test_zero_turn_is_parallel_at_every_role_and_offset(self):
+        for role, pane in settings.defaults(("Left", "Right", "Monitor 4")).items():
+            pane.update(x=18, y=-14)
+            neutral = pane_world(role, pane, .70, NEUTRAL)
+            np.testing.assert_allclose(neutral[:, 2], neutral[0, 2])
+            pane["yaw"] = 15
+            edge = np.diff(pane_world(role, pane, .70, NEUTRAL)[:2], axis=0)[0]
+            self.assertAlmostEqual(np.degrees(np.arctan2(-edge[2], edge[0])), 15)
+
     def test_each_monitor_can_follow_either_axis_or_neither(self):
         for horizontal, vertical in ((True, True), (True, False), (False, True), (False, False)):
             with self.subTest(horizontal=horizontal, vertical=vertical):

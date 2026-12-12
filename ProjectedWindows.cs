@@ -149,7 +149,7 @@ internal sealed class ProjectedWindows(int count, Rectangle desktopBounds, bool 
     {
         var published = Volatile.Read(ref presented);
         var pose = fullZone ? published?.Full : published?.Displayed;
-        if (pose == null || Hidden) return (-1, default);
+        if (pose == null || Hidden || size.Width <= 0 || size.Height <= 0) return (-1, default);
         var pixel = new Vector2(2f * (point.X + .5f) / size.Width - 1, 1 - 2f * (point.Y + .5f) / size.Height);
         for (int order = 0; order < count; order++)
         {
@@ -169,15 +169,16 @@ internal sealed class ProjectedWindows(int count, Rectangle desktopBounds, bool 
                 var b = middle - a;
                 var c = last - a;
                 float area = Cross(b, c);
-                if (Math.Abs(area) < 1e-9f) continue;
+                if (!float.IsFinite(area) || Math.Abs(area) < 1e-9f) continue;
                 float y = Cross(pixel - a, c) / area, z = Cross(b, pixel - a) / area, x = 1 - y - z;
-                if (Math.Min(x, Math.Min(y, z)) < 0) continue;
+                if (!(x >= 0 && y >= 0 && z >= 0)) continue;
                 x /= pose[i + 3]; y /= pose[i + 8]; z /= pose[i + 13];
                 float inv = 1 / (x + y + z);
                 var uv = new Vector2((pose[i + 4] * x + pose[i + 9] * y + pose[i + 14] * z) * inv,
                     ((vertex & 1) == 0 ? x + z : y) * inv);
                 float fit = pose[start + 2];
                 if (fit > 0) uv = (uv - new Vector2(.5f)) * new Vector2(Math.Max(1, 1 / fit), Math.Max(1, fit)) + new Vector2(.5f);
+                if (!float.IsFinite(uv.X) || !float.IsFinite(uv.Y)) continue;
                 return (pane, uv);
             }
         }

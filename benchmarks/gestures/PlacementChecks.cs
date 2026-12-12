@@ -1,4 +1,6 @@
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Text.Json;
 using System.Runtime.InteropServices;
 using Vrm;
 using static Vrm.WorkspacePlacement;
@@ -16,6 +18,10 @@ internal static class PlacementChecks
             {
                 if (!SetThreadDesktop(desktop)) throw new Win32Exception(Marshal.GetLastWin32Error());
                 CheckWindow();
+                CheckFullscreenRestore();
+                CheckFullscreenMonitorChoice();
+                CheckPlacementSave();
+                CheckFrozenPlacement();
                 CheckHeldButtons();
             }
             catch (Exception error) { failure = error; }
@@ -30,6 +36,174 @@ internal static class PlacementChecks
         if (failure != null) throw new InvalidOperationException("Private desktop placement check failed", failure);
         Console.WriteLine("Private-desktop restore, owner guard, rejected placement, cross-pane drag and canceled presses passed.");
     }
+
+    private static void CheckPlacementSave()
+    {
+        var folder = Directory.CreateTempSubdirectory("VRM-placement-check-");
+        string path = Path.Combine(folder.FullName, "history.json");
+        using var writing = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var form = new Form { StartPosition = FormStartPosition.Manual, Bounds = new Rectangle(20, 20, 320, 240) };
+        form.Show();
+        nint handle = form.Handle;
+        int attempts = 0;
+        FileStream CreateFile(string name)
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                writing.Set();
+                if (!release.Wait(TimeSpan.FromSeconds(8)))
+                    throw new TimeoutException("Placement save blocked the message pump.");
+                throw new IOException("Simulated first write failure");
+            }
+            return File.Create(name);
+        }
+
+        try
+        {
+            var screen = Screen.FromHandle(handle);
+            var history = new WorkspaceWindowHistory(new() { ["Center"] = screen },
+                hwnd => hwnd == handle ? ((uint)Environment.ProcessId, "Placement probe") : null, path, CreateFile);
+            try
+            {
+                PumpUntil(() => writing.IsSet);
+                var responses = Task.Run(() =>
+                {
+                    var delays = new List<double>();
+                    for (int i = 0; i < 64; i++)
+                    {
+                        long start = Stopwatch.GetTimestamp();
+                        if (SendMessageTimeoutW(handle, 0, 0, 0, 2, 100, out _) == 0)
+                            throw new TimeoutException("UI thread missed its 100 ms response deadline during a placement save.");
+                        delays.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                        Thread.Sleep(20);
+                    }
+                    return delays.Max();
+                });
+                int step = 0;
+                PumpUntil(() =>
+                {
+                    // Exercise the same native bounds the desktop scan reads after a drag or resize.
+                    form.Bounds = new Rectangle(40 + step % 80, 50, 360 + step % 100, 260);
+                    step++;
+                    return responses.IsCompleted;
+                });
+                Console.WriteLine($"Blocked placement write: 64 UI probes, max {responses.GetAwaiter().GetResult():F2} ms.");
+                form.Bounds = new Rectangle(75, 60, 431, 293);
+            }
+            finally
+            {
+                release.Set();
+                history.Dispose();
+            }
+            var expected = Read(handle).Normal;
+            using var document = JsonDocument.Parse(File.ReadAllBytes(path));
+            var saved = document.RootElement.EnumerateArray().Single();
+            var bounds = Screen.FromHandle(handle).Bounds;
+            if (attempts != 2 || saved.GetProperty("X").GetInt32() != expected.X - bounds.X ||
+                saved.GetProperty("Y").GetInt32() != expected.Y - bounds.Y ||
+                saved.GetProperty("Width").GetInt32() != expected.Width ||
+                saved.GetProperty("Height").GetInt32() != expected.Height)
+                throw new InvalidOperationException("Final placement was lost while a previous write was pending.");
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private static void CheckFrozenPlacement()
+    {
+        var folder = Directory.CreateTempSubdirectory("VRM-wake-check-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "history.json");
+            var target = Screen.PrimaryScreen!;
+            var displaced = Screen.AllScreens.FirstOrDefault(screen => screen.DeviceName != target.DeviceName) ?? target;
+            var monitors = new Dictionary<string, Screen> { ["Left"] = target };
+            if (target != displaced) monitors["Right"] = displaced;
+            using var form = new Form { StartPosition = FormStartPosition.Manual,
+                Bounds = new Rectangle(target.WorkingArea.X + 50, target.WorkingArea.Y + 40, 360, 240) };
+            form.Show();
+            WorkspaceWindowHistory OpenHistory() => new(monitors,
+                hwnd => hwnd == form.Handle ? ((uint)Environment.ProcessId, "Wake probe") : null, path, File.Create);
+            var expected = Read(form.Handle).Normal;
+            using (var history = OpenHistory())
+            {
+                PumpUntil(() => File.Exists(path));
+                history.Freeze();
+                form.Bounds = new Rectangle(displaced.WorkingArea.Location, new Size(480, 360));
+                form.WindowState = FormWindowState.Maximized;
+            }
+            using var restored = OpenHistory();
+            PumpUntil(() => Screen.FromHandle(form.Handle).DeviceName == target.DeviceName &&
+                form.WindowState == FormWindowState.Normal && Read(form.Handle).Normal == expected);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private static void CheckFullscreenRestore()
+    {
+        var folder = Directory.CreateTempSubdirectory("VRM-fullscreen-check-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "history.json");
+            using var form = new GamePopup { FormBorderStyle = FormBorderStyle.None, StartPosition = FormStartPosition.Manual };
+            form.Show();
+            nint handle = form.Handle;
+            var screen = Screen.FromHandle(handle);
+            WorkspaceWindowHistory OpenHistory() => new(new() { ["Center"] = screen },
+                hwnd => hwnd == handle ? ((uint)Environment.ProcessId, "Fullscreen probe") : null, path, File.Create);
+            form.Bounds = screen.Bounds;
+            using (var history = OpenHistory())
+                PumpUntil(() => File.Exists(path));
+            form.Bounds = new Rectangle(screen.Bounds.Location, new Size(640, 480));
+            using var restored = OpenHistory();
+            PumpUntil(() => form.Bounds == screen.Bounds);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private static void PumpUntil(Func<bool> done)
+    {
+        var timeout = Stopwatch.StartNew();
+        while (!done())
+        {
+            Application.DoEvents();
+            if (timeout.Elapsed.TotalSeconds > 6) throw new TimeoutException("Placement test message loop timed out.");
+            Thread.Sleep(1);
+        }
+    }
+
+    private static void CheckFullscreenMonitorChoice()
+    {
+        if (Screen.AllScreens.Length < 2) return;
+        var center = Screen.PrimaryScreen!;
+        var side = Screen.AllScreens.First(screen => screen.DeviceName != center.DeviceName);
+        foreach (bool maximize in new[] { false, true })
+        {
+            var folder = Directory.CreateTempSubdirectory("VRM-monitor-choice-");
+            try
+            {
+                string path = Path.Combine(folder.FullName, "history.json");
+                using var form = new Form { StartPosition = FormStartPosition.Manual,
+                    FormBorderStyle = maximize ? FormBorderStyle.Sizable : FormBorderStyle.None,
+                    Bounds = new Rectangle(center.WorkingArea.Location, new Size(320, 240)) };
+                form.Show();
+                WorkspaceWindowHistory OpenHistory() => new(new() { ["Center"] = center, ["Monitor 4"] = side },
+                    hwnd => hwnd == form.Handle ? ((uint)Environment.ProcessId, "Monitor choice") : null, path, File.Create);
+                using (var initial = OpenHistory()) PumpUntil(() => File.Exists(path));
+                form.Bounds = maximize ? new Rectangle(side.WorkingArea.Location, new Size(320, 240)) : side.Bounds;
+                if (maximize) form.WindowState = FormWindowState.Maximized;
+                using var restored = OpenHistory();
+                PumpUntil(() => File.ReadAllText(path).Contains("Monitor 4"));
+                if (Screen.FromHandle(form.Handle).DeviceName != side.DeviceName)
+                    throw new InvalidOperationException("Saved placement overrode the selected monitor.");
+            }
+            finally { folder.Delete(recursive: true); }
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern nint SendMessageTimeoutW(nint hwnd, uint message, nuint wp, nint lp, uint flags,
+        uint timeoutMs, out nuint result);
 
     private static void CheckHeldButtons()
     {
@@ -70,6 +244,19 @@ internal static class PlacementChecks
         zones.MainZone = 1;
         if (zones.Preview != null || zones.Up(projector, destination))
             throw new InvalidOperationException("Promoting the grabbed zone to desktop preserved stale input");
+    }
+
+    private sealed class GamePopup : Form
+    {
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                parameters.Style |= unchecked((int)0x80000000); // WS_POPUP, as used by borderless games.
+                return parameters;
+            }
+        }
     }
 
     private sealed class CaptionWindow : Form

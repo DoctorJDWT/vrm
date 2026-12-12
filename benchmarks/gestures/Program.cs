@@ -6,7 +6,17 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is ["--logical"])
+        {
+            LogicalChecks.Run();
+            return;
+        }
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        if (args is ["--placement-only"])
+        {
+            PlacementChecks.Run();
+            return;
+        }
         if (args.Length == 0)
         {
             PlacementChecks.Run();

@@ -46,7 +46,7 @@ internal sealed class WindowGestures
 
     public bool Update(HandPose pose, Point point, Size size, ProjectedWindows zones, long now)
     {
-        if (pose is HandPose.Lost || zones.Hidden)
+        if (pose is HandPose.Lost || zones.Hidden || size.Width <= 0 || size.Height <= 0)
             return Reset();
         bool changed = false;
         if (lastSample != 0 && Stopwatch.GetElapsedTime(lastSample, now).TotalSeconds > .3)
@@ -121,7 +121,7 @@ internal sealed class WindowGestures
                     selectedZone = hit;
                     selection = hovered;
                 }
-                return Publish(new Pointer(aim, hovered != 0 && selection == hovered)) || changed;
+                return Publish(aim, hovered != 0 && selection == hovered) || changed;
 
             case HandPose.Pinch:
                 if (needsPoint)
@@ -136,7 +136,7 @@ internal sealed class WindowGestures
                 var target = new Point(Math.Clamp(point.X + grabOffset.X, 0, size.Width - 1),
                                        Math.Clamp(point.Y + grabOffset.Y, 0, size.Height - 1));
                 aim = Smooth(aim, target, .55f);
-                return Publish(new Pointer(aim, true)) || changed;
+                return Publish(aim, true) || changed;
 
             case HandPose.Closed:
             case HandPose.Open:
@@ -172,6 +172,13 @@ internal sealed class WindowGestures
             return false;
         Volatile.Write(ref pointer, next);
         return true;
+    }
+
+    private bool Publish(Point position, bool engaged)
+    {
+        if (pointer is { } current && current.Position == position && current.Engaged == engaged)
+            return false;
+        return Publish(new Pointer(position, engaged));
     }
 }
 

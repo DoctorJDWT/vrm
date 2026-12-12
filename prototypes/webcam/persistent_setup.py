@@ -73,11 +73,16 @@ def restore_physical(output, physical_id, original, original_group):
 
 def configure(action):
     groups = s.virtual_groups()
+    keys = s.persistent_groups(groups)
+    base = set(groups) - set(keys)
+    if action == "remove" and not groups:
+        # Disabled adapters have no GDI outputs but their device registrations still exist.
+        run_helper(action)
+        print("VRM side adapter registrations removed.", flush=True)
+        return
     output = s.physical_output(s.displays(), groups)
     original = s.api.EnumDisplaySettings(output, -1)
     physical_id = s.recovery.monitor_id(output)
-    keys = s.persistent_groups(groups)
-    base = set(groups) - set(keys)
     if len(base) != 1:
         raise RuntimeError("Expected one original Virtual Display Driver and no temporary adapters.")
     original_group = base.pop()
@@ -106,7 +111,17 @@ def main(action):
         if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
             raise RuntimeError("Close the VRM workspace before configuring its adapters.")
         try:
-            configure(action)
+            if action == "disconnect-legacy":
+                active = s.displays()
+                virtual = {name for names in s.virtual_groups().values() for name in names}
+                if active.keys() & virtual:
+                    s.recovery.restore(s)
+                    if s.displays().keys() & virtual:
+                        raise RuntimeError("Detach active virtual displays in Windows Display Settings before disconnecting them.")
+                run_helper(action)
+                print("VRM virtual monitors disconnected.", flush=True)
+            else:
+                configure(action)
         finally:
             win32event.ReleaseMutex(mutex)
     finally:
@@ -114,6 +129,6 @@ def main(action):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["install"], ["remove"]):
-        raise SystemExit("Specify install or remove.")
+    if sys.argv[1:] not in (["install"], ["remove"], ["disconnect-legacy"]):
+        raise SystemExit("Specify install, remove, or disconnect-legacy.")
     main(sys.argv[1])

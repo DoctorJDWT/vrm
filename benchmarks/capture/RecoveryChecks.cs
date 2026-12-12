@@ -16,7 +16,7 @@ internal static class RecoveryChecks
         var clock = new Clock();
         int attempts = 0;
         static Exception InvalidCall() => new COMException("Invalid call", unchecked((int)0x887A0001));
-        string? result = ProjectionRecovery.Run(default, () => 0, (_, ready) =>
+        var result = ProjectionRecovery.Run(default, () => 0, (_, ready) =>
         {
             attempts++;
             Require(attempts <= 3, "retry budget exhausted");
@@ -24,7 +24,8 @@ internal static class RecoveryChecks
             clock.Advance(4);
             throw InvalidCall();
         }, clock);
-        Require(attempts == 3 && result?.Contains("could not recover") == true, "repeated one-frame attempts");
+        Require(attempts == 3 && result is { RestartWorkspace: true } &&
+            result.Message.Contains("could not recover"), "repeated one-frame attempts");
 
         attempts = 0;
         result = ProjectionRecovery.Run(default, () => 0, (_, _) =>
@@ -32,7 +33,17 @@ internal static class RecoveryChecks
             attempts++;
             throw InvalidCall();
         }, clock);
-        Require(attempts == 1 && result?.Contains("Invalid call") == true, "startup error");
+        Require(attempts == 1 && result is { RestartWorkspace: false } &&
+            result.Message.Contains("Invalid call"), "startup error");
+
+        attempts = 0;
+        result = ProjectionRecovery.Run(default, () => 0, (_, _) =>
+        {
+            attempts++;
+            clock.Advance(10);
+            throw new DisplayUnavailableException("Startup display moved", layoutChanged: true);
+        }, clock);
+        Require(attempts == 2 && result is { RestartWorkspace: true }, "layout lost before first present");
 
         int generation = 0;
         attempts = 0;
@@ -55,16 +66,34 @@ internal static class RecoveryChecks
         }, clock);
         Require(attempts == 3 && result == null, "independent outage after stable recovery");
 
-        using var stop = new CancellationTokenSource();
+        using var power = new ProjectionPower();
         attempts = 0;
-        result = ProjectionRecovery.Run(stop.Token, () => 0, (_, _) =>
+        result = ProjectionRecovery.Run(default, () => 0, (_, ready) =>
         {
             attempts++;
-            stop.CancelAfter(50);
-            throw new DisplayUnavailableException("Display gone");
-        }, clock);
-        Require(stop.IsCancellationRequested && attempts == 1 && result == null, "stop during reconnect");
-        Console.WriteLine("Projection recovery deadline, startup, independent outages and cancellation passed.");
+            if (attempts == 1)
+            {
+                ready();
+                throw new DisplayUnavailableException("Display gone");
+            }
+            if (attempts == 2)
+            {
+                power.Suspend();
+                clock.Advance(120);
+                power.Resume();
+                throw new DisplayUnavailableException("Display still enumerating");
+            }
+            ready();
+        }, clock, power);
+        Require(attempts == 3 && result == null, "sleep during recovery leaves a fresh retry budget");
+
+        using var stop = new CancellationTokenSource();
+        power.Suspend();
+        attempts = 0;
+        stop.CancelAfter(50);
+        result = ProjectionRecovery.Run(stop.Token, () => 0, (_, _) => attempts++, clock, power);
+        Require(stop.IsCancellationRequested && attempts == 0 && result == null, "stop while suspended");
+        Console.WriteLine("Projection recovery deadline, startup, independent outages, sleep and cancellation passed.");
     }
 
     private static void Require(bool condition, string operation)

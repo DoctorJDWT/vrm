@@ -2,6 +2,7 @@
 import json
 import mmap
 import struct
+import time
 
 import win32event
 
@@ -10,9 +11,12 @@ HAND_OFFSET = 8192
 HAND_SAMPLE = struct.Struct("<IIdddIdd")
 
 
+TRACKED_AT_OFFSET = HAND_OFFSET + 8 + HAND_SAMPLE.size
+
+
 class LayoutPreview:
     def __init__(self, name):
-        self.buffer = mmap.mmap(-1, HAND_OFFSET + 8 + HAND_SAMPLE.size, tagname=name)
+        self.buffer = mmap.mmap(-1, TRACKED_AT_OFFSET + 8, tagname=name)
         self.changed = win32event.CreateEvent(None, False, False, name + "-changed")
         self.recenter = win32event.CreateEvent(None, False, False, name + "-recenter")
         self.lock = win32event.CreateMutex(None, False, name + "-lock")
@@ -23,10 +27,11 @@ class LayoutPreview:
         self.changed.Close()
         self.recenter.Close()
 
-    def publish_eye(self, eye):
+    def publish_eye(self, eye, tracked_at=0.):
         win32event.WaitForSingleObject(self.lock, win32event.INFINITE)
         try:
             struct.pack_into("<3d", self.buffer, 8, *eye)
+            struct.pack_into("<d", self.buffer, TRACKED_AT_OFFSET, tracked_at)
         finally:
             win32event.ReleaseMutex(self.lock)
 
@@ -35,6 +40,15 @@ class LayoutPreview:
         try:
             eye = struct.unpack_from("<3d", self.buffer, 8)
             return eye if eye[2] else (0, 0, .83)
+        finally:
+            win32event.ReleaseMutex(self.lock)
+
+    def capture_eye(self):
+        win32event.WaitForSingleObject(self.lock, win32event.INFINITE)
+        try:
+            stamp, = struct.unpack_from("<d", self.buffer, TRACKED_AT_OFFSET)
+            if stamp and time.monotonic() - stamp <= 1.0:
+                return struct.unpack_from("<3d", self.buffer, 8)
         finally:
             win32event.ReleaseMutex(self.lock)
 
@@ -51,6 +65,12 @@ class LayoutPreview:
             return struct.unpack_from("<I", self.buffer, 32)[0]
         finally:
             win32event.ReleaseMutex(self.lock)
+
+    def enable_presence(self, enabled):
+        struct.pack_into("<I", self.buffer, HAND_OFFSET + 4, enabled)
+
+    def presence_enabled(self):
+        return struct.unpack_from("<I", self.buffer, HAND_OFFSET + 4)[0] != 0
 
     def enable_hand(self, enabled):
         struct.pack_into("<I", self.buffer, HAND_OFFSET, enabled)
@@ -95,6 +115,10 @@ class LayoutPreview:
         win32event.WaitForSingleObject(self.lock, win32event.INFINITE)
         try:
             size = struct.unpack_from("<I", self.buffer, 4)[0]
-            return self.version, json.loads(self.buffer[DRAFT_OFFSET:DRAFT_OFFSET+size]) if size else None
+            version = self.version
+            raw = self.buffer[DRAFT_OFFSET:DRAFT_OFFSET+size]
         finally:
             win32event.ReleaseMutex(self.lock)
+        # Copy a consistent snapshot under the shared camera/editor lock, then
+        # decode without delaying eye, presence, or hand sample publishers.
+        return version, json.loads(raw) if raw else None
