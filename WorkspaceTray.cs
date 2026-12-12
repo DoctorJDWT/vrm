@@ -189,12 +189,17 @@ internal sealed class WorkspaceTray : NativeWindow, IDisposable
         protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
         {
             if (!e.Item.Selected || !e.Item.Enabled) return;
-            using var brush = new SolidBrush(WorkspaceTheme.Accent);
-            e.Graphics.FillRectangle(brush, 0, 0, e.Item.Width, e.Item.Height);
+            int radius = Math.Max(3, e.ToolStrip!.DeviceDpi * 5 / 96);
+            var bounds = new Rectangle(2, 1, e.Item.Width - 4, e.Item.Height - 2);
+            using var brush = new SolidBrush(Color.FromArgb(42, WorkspaceTheme.Accent));
+            var state = e.Graphics.Save();
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            e.Graphics.FillRoundedRectangle(brush, bounds, new Size(radius, radius));
+            e.Graphics.Restore(state);
         }
         protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
         {
-            using var border = new Pen(WorkspaceTheme.Outline);
+            using var border = new Pen(WorkspaceTheme.Edge);
             var bounds = e.ToolStrip.ClientRectangle;
             e.Graphics.DrawRectangle(border, 0, 0, bounds.Width - 1, bounds.Height - 1);
         }
@@ -207,7 +212,7 @@ internal sealed class WorkspaceTray : NativeWindow, IDisposable
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = !e.Item.Enabled ? WorkspaceTheme.Muted
-                : e.Item.Selected ? WorkspaceTheme.AccentText : WorkspaceTheme.Text;
+                : e.Item.Selected ? WorkspaceTheme.Accent : WorkspaceTheme.Text;
             base.OnRenderItemText(e);
         }
     }
