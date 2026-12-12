@@ -5,6 +5,67 @@ from math import isfinite
 
 import monitor_settings as ms
 
+SECTIONS = ("Displays", "Performance", "Tracking & input", "Appearance", "General", "Help & recovery")
+
+
+def remembered_page(value):
+    aliases = {"Workspace": "Displays", "Displays & performance": "Displays",
+               "Advanced": "Performance", "Quick tutorial": "Help & recovery"}
+    if not isinstance(value, str):
+        return SECTIONS[0]
+    return value if value in SECTIONS else aliases.get(value, SECTIONS[0])
+
+
+def build_display_picker(parent, widgets, settings, devices, screen_width, adjust, window_mode, hybrid_home):
+    from preview import NEUTRAL, VIEW_HEIGHT, VIEW_WIDTH, project, workspace_world
+    from workspace_styles import high_contrast_colors
+
+    active = "Center"
+
+    def choose(role, event):
+        nonlocal active
+        active = role
+        picker.set(active)
+        refresh()
+
+    overview = ms.DisplayMap(parent, widgets.panel, choose, high_contrast_colors())
+    overview.grid(sticky="ew", pady=(0, widgets.gap))
+    row = ttk.Frame(parent)
+    row.grid(sticky="ew", pady=(0, widgets.gap))
+    row.columnconfigure(0, weight=1)
+    picker = ttk.Combobox(row, state="readonly", values=list(devices), width=10)
+    picker.set(active)
+    picker.grid(row=0, column=0, sticky="ew", padx=(0, widgets.gap))
+    picker.bind("<<ComboboxSelected>>", lambda event: choose(picker.get(), event))
+    ttk.Button(row, text="Identify", command=lambda: widgets.run_action(
+        lambda: adjust(active, "Identify"))).grid(row=0, column=1)
+    summary = ttk.Label(parent, style="Status.TLabel")
+    widgets.panel.wrap(summary)
+    summary.grid(sticky="ew", pady=(0, widgets.gap))
+    edit, mode = widgets.action_row(parent, (
+        ("Edit zone layout" if window_mode else "Edit monitor layout", lambda: adjust(active)),
+        ("Display mode", lambda: adjust(active, "Display")),
+    ))
+    edit.configure(style="Apply.TButton")
+
+    def refresh():
+        panes = {role: settings[role] for role in devices}
+        world = workspace_world(panes, screen_width, panes["Center"].get("static_eye") or NEUTRAL)
+        boxes = {}
+        for role, surface in world.items():
+            points = project(surface, screen_width) / (VIEW_WIDTH, VIEW_HEIGHT)
+            boxes[role] = (*points.min(axis=0), *points.max(axis=0))
+        overview.show(boxes, active)
+        pane = panes[active]
+        source = window_mode and active != hybrid_home
+        mode.configure(text="Window source" if source else "Display mode")
+        rate = pane.get("refresh_hz")
+        detail = "Window zone" if source else f"{rate} Hz" if rate else "Automatic refresh"
+        summary.configure(text=f"{ms.ALL_ROLES.index(active) + 1} - {active}   /   {pane['width']} x {pane['height']}   /   {detail}")
+
+    refresh()
+    return refresh
+
 
 def manual_viewer_eye(distance, offset, height):
     values = tuple(map(float, (distance, offset, height)))
@@ -113,7 +174,7 @@ class SettingsWidgets:
 
     def action_row(self, parent, actions):
         row = ttk.Frame(parent)
-        row.grid(sticky="ew")
+        row.grid(sticky="ew", pady=(0, self.gap))
         buttons = [ttk.Button(row, text=label, command=lambda command=command: self.run_action(command))
                    for label, command in actions]
         for column, button in enumerate(buttons):
@@ -137,6 +198,7 @@ class SettingsWidgets:
                                           padx=(self.gap if index else 0, 0), pady=0)
 
         row.bind("<Configure>", reflow)
+        return buttons
 
 
 def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, apply_saved_layout):
@@ -245,8 +307,8 @@ def build_tutorial(section, widgets, tutorial, *, window_mode, hybrid_home, sing
 
     try_layout = section(tutorial, "2. Preview a new layout")
     surface = "zone" if window_mode else "monitor"
-    widgets.hint(try_layout, f"In the layout editor, drag a {surface} to move it and set its screen diagonal under Placement to resize it. "
-                     "Try Curvature under Placement. Select Apply layout to keep your changes or Cancel to discard them.")
+    widgets.hint(try_layout, f"In Displays, select a {surface} and edit the layout. Drag it to move it or use the rotation rings. "
+                     "Open Size & shape to resize or curve it. Select Apply layout to keep changes or Cancel to discard them.")
     widgets.action(try_layout, f"Edit {surface} layout", adjust)
 
     try_apps = section(tutorial, "3. Move an app")
@@ -265,6 +327,6 @@ def build_tutorial(section, widgets, tutorial, *, window_mode, hybrid_home, sing
     widgets.hint(explore, "Pick a workspace background in Appearance. " + (
         "In Tracking & input, turn on Enable hand gestures and choose Calibrate pointing to try hand controls."
         if window_mode else
-        "In Advanced, turn on Show FPS overlay to see how often each monitor updates."
+        "In Performance, turn on Show FPS overlay to see how often each monitor updates."
     ))
     widgets.hint(explore, "Use Close workspace in the VRM tray menu, or press Ctrl+Alt+F12, to return to your physical desktop.")

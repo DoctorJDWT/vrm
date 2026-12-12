@@ -17,7 +17,8 @@ import time
 
 from camera_presence import AUTO_HIDE_DELAY_SECONDS, AWAY, PRESENT, UNKNOWN
 import monitor_settings as ms
-from settings_pages import SettingsWidgets, build_saved_layouts, build_tutorial, build_manual_viewer
+from settings_pages import (SECTIONS, SettingsWidgets, build_display_picker, build_saved_layouts,
+                            build_tutorial, build_manual_viewer, remembered_page)
 import recovery
 import pywintypes
 import win32api as api
@@ -967,6 +968,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             settings.update(candidate)
 
     def refresh_layout_controls():
+        refresh_displays()
         if has_hinged_sides:
             hinged.set(settings["Center"].get("hinged_sides", False))
         if not verify:
@@ -1071,20 +1073,16 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             editor_panel.prompt(title, str(error))
 
     gap = panel.px(6)
-    tutorial = "Quick tutorial"
+    tutorial = "Help & recovery"
     tutorial_path = ms.PATH.with_name("quick-tutorial-shown.json")
     tutorial_pending = not verify and not ms.load_preference(tutorial_path, False)
-    displays_page = "Displays & performance" if window_workspace else "Displays"
-    performance_page = displays_page if window_workspace else "Advanced"
-    destinations = ("Workspace", displays_page, "Tracking & input", "Appearance", "General")
-    if not window_workspace:
-        destinations += (performance_page,)
-    destinations += (tutorial,)
+    displays_page = "Displays"
+    performance_page = "Performance"
+    destinations = SECTIONS
     section_path = ms.PATH.with_name("settings-section.json")
-    remembered_section = ms.load_preference(section_path, destinations[0])
-    if remembered_section == "Displays & performance":
-        remembered_section = displays_page
-    active_page = remembered_section if remembered_section in destinations else destinations[0]
+    active_page = remembered_page(ms.load_preference(section_path, destinations[0]))
+    if layout_notice:
+        active_page = displays_page
     current_section = tk.StringVar(controls, active_page)
     workspace_mode = "Hybrid" if hybrid_home else "Window" if window_workspace else "Monitor"
     panel.itemconfigure(panel.title, text=f"Settings   ·   {workspace_mode} mode")
@@ -1177,6 +1175,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     tracking = section("Tracking & input", "Tracking")
     action(tracking, "Recenter", recenter)
     hint(tracking, "Look straight ahead, then select Recenter to set your neutral head position.")
+    action(tracking, "Head movement & workspace aim", lambda: adjust("Center", "Tracking"))
     def set_manual_viewer(eye):
         candidate = {role: dict(pane) for role, pane in settings.items()}
         center = candidate["Center"]
@@ -1187,6 +1186,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             center.update(static_eye=eye, manual_eye=True)
         ms.save(candidate, destination=profile)
         settings.update(candidate)
+        refresh_displays()
 
     build_manual_viewer(section("Tracking & input", "Manual viewer position"), widgets, settings,
                         set_manual_viewer, lambda: set_manual_viewer(None))
@@ -1204,12 +1204,12 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 nonlocal requested
                 requested = "monitor"
                 close()
-            mode = section("Workspace", "Workspace mode")
+            mode = section("General", "Workspace mode")
             if hybrid_home:
                 action(mode, "Switch to Window mode", switch_to_windows)
             action(mode, "Switch to Monitor mode", switch_to_monitors)
         else:
-            mode = section("Workspace", "Workspace mode")
+            mode = section("General", "Workspace mode")
             action(mode, "Switch to Window mode", switch_to_windows)
         hint(mode, {
             "Monitor": "Monitor mode uses a separate Windows display for each monitor. Window mode keeps one desktop and puts apps in zones.",
@@ -1218,13 +1218,15 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         }[workspace_mode])
         hint(mode, "Switching modes can rearrange Windows desktops and open apps.")
     if layout_notice:
-        for destination in ("Workspace", tutorial):
+        for destination in (displays_page, tutorial):
             notice = ttk.Label(pages[destination], text=layout_notice, style="Status.TLabel")
             panel.wrap(notice)
             notice.grid(sticky="ew", pady=(0, gap * 2))
 
-    monitors = section("Workspace", "Window zones" if window_workspace else "Monitors")
-    action(monitors, "Edit zone layout" if window_workspace else "Edit monitor layout", adjust, style="Apply.TButton")
+    monitors = section(displays_page, "Arrange zones" if window_workspace else "Arrange displays")
+    screen_width = float(sys.argv[sys.argv.index("--screen-width")+1]) if "--screen-width" in sys.argv else .70
+    refresh_displays = build_display_picker(monitors, widgets, settings, devices, screen_width, adjust,
+                                            bool(window_workspace), hybrid_home)
     source_actions = []
     if window_workspace:
         main_status = tk.StringVar(controls)
@@ -1276,10 +1278,8 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 return
             refresh_layout_controls()
 
-        screen_width = float(sys.argv[sys.argv.index("--screen-width")+1]) if "--screen-width" in sys.argv else .70
-
         highlight_layout = build_saved_layouts(
-            section("Workspace", "Saved layouts"), widgets, screen_width,
+            section(displays_page, "Saved layouts"), widgets, screen_width,
             lambda: ms.layout_snapshot(settings, devices), apply_saved_layout)
 
     visibility = section("Tracking & input", "Camera visibility")
@@ -1306,7 +1306,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         except pywintypes.error:
             return "Mode unavailable"
 
-    display_section = section(displays_page, "Displays")
+    display_section = section(performance_page, "Output & refresh")
     physical_status = ttk.Label(display_section, text=f"Physical output · {display_mode_text(output)}",
                                 style="Status.TLabel")
     panel.wrap(physical_status)
@@ -1325,20 +1325,8 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         switch(display_section, HIGH_REFRESH_LABEL, high_refresh, save_refresh)
         hint(display_section, "Uses a faster rate up to 165 Hz when your display and Center support it. "
              "Takes effect the next time you enter Monitor mode.")
-    for role, device in devices.items():
-        is_display = not window_workspace or role == hybrid_home
-        detail = display_mode_text(device) if is_display else "Window zone"
-        row = ttk.Frame(display_section)
-        row.grid(sticky="ew", pady=(gap, 0))
-        row.columnconfigure(0, weight=1)
-        description = ttk.Frame(row)
-        description.grid(row=0, column=0, sticky="w")
-        ttk.Label(description, text=role).grid(sticky="w")
-        ttk.Label(description, text=detail, style="Status.TLabel").grid(sticky="w")
-        tab = "Display" if is_display else "Source"
-        ttk.Button(row, text="Display mode" if is_display else "Source",
-                   command=lambda role=role, tab=tab: run_action(lambda: adjust(role, tab))).grid(
-                       row=0, column=1, sticky="e", padx=(gap, 0))
+    hint(display_section, "To change one display's resolution or refresh rate, select it in Displays and open Display mode." if not window_workspace else
+         "Select a zone in Displays to change its source or dimensions.")
 
     overlay = section(performance_page, "On-screen display")
     overlay_visible = tk.BooleanVar(controls)
@@ -1385,7 +1373,8 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
 
     if not window_workspace:
         performance = section(performance_page, "Display priority")
-        overlay.grid_configure(row=1)
+        display_section.grid_configure(row=1)
+        overlay.grid_configure(row=2)
         performance.grid_configure(row=0)
         choices = ("Off", "Center monitor", "Active app")
         priority_choice = tk.StringVar(controls, choices[1 + int(fps_follow_active)] if center_fps_goal else "Off")
@@ -1546,15 +1535,29 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     panel.footer.columnconfigure(0, weight=1)
     close_settings = ttk.Button(panel.footer, text="Close settings", command=dismiss)
     close_settings.grid(row=0, column=1, sticky="e")
-    recovery_section = section("General", "Desktop recovery")
+    def open_logs():
+        folder = ms.PATH.parent / "logs"
+        try:
+            folder.mkdir(exist_ok=True, parents=True)
+            os.startfile(folder)
+        except OSError as error:
+            panel.prompt("Session logs", str(error))
+
+    diagnostics = section(performance_page, "Diagnostics")
+    action(diagnostics, "Open session logs", open_logs)
+    hint(diagnostics, "Compare distinct frame rates with the FPS overlay. A still desktop may not produce new frames.")
+    build_tutorial(section, widgets, tutorial, window_mode=bool(window_workspace), hybrid_home=hybrid_home,
+                   single_pane=len(devices) == 1, verify=verify, recenter=recenter, adjust=adjust)
+    recovery_section = section(tutorial, "Desktop recovery")
     recovery_hint = ttk.Label(recovery_section, text="Restore physical desktop closes the workspace and returns Windows to its prior display layout.",
                               style="Status.TLabel")
     panel.wrap(recovery_hint)
     recovery_hint.grid(sticky="ew", pady=(0, gap))
     action(recovery_section, "Restore physical desktop", close)
 
-    build_tutorial(section, widgets, tutorial, window_mode=bool(window_workspace), hybrid_home=hybrid_home,
-                   single_pane=len(devices) == 1, verify=verify, recenter=recenter, adjust=adjust)
+    support = section(tutorial, "Troubleshooting")
+    hint(support, "If a monitor disappears after wake, let Windows reconnect it. If the layout is still missing, restore the physical desktop and reopen VRM.")
+    action(support, "Open session logs", open_logs)
 
     pages[active_page].grid(row=0, column=0, sticky="ew")
     select_section(active_page)

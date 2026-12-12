@@ -25,6 +25,23 @@ from preview import NEUTRAL
 class ResponsivenessTests(unittest.TestCase):
     """Scheduling and redundant-work checks with no mapped windows or devices."""
 
+    def test_dropdown_keeps_flat_selection_and_native_values_after_reopening_settings(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.object(workspace_styles, "high_contrast_colors", return_value=None):
+            settings.theme(root)
+            selector = ttk.Combobox(root, values=("Center", "Left"), state="readonly")
+            selector.current(1)
+            settings.theme(root)
+            popup = root.tk.call("ttk::combobox::PopdownWindow", selector)
+            root.tk.call("ttk::combobox::ConfigureListbox", selector)
+            items = f"{popup}.f.l"
+            self.assertEqual(root.tk.call(items, "get", 0, "end"), ("Center", "Left"))
+            self.assertEqual(root.tk.call(items, "curselection"), (1,))
+            self.assertEqual(str(root.tk.call(items, "cget", "-selectbackground")), workspace_styles.ACCENT)
+            self.assertEqual(str(root.tk.call(items, "cget", "-selectborderwidth")), "0")
+
     def test_action_row_only_reflows_when_crossing_width_threshold(self):
         panel = SimpleNamespace(px=lambda value: value)
         widgets = settings_pages.SettingsWidgets(panel, Mock())
@@ -407,14 +424,49 @@ class LayoutEditorTests(unittest.TestCase):
         editor.submit()
         self.apply.assert_called_once_with(editor.data)
 
-    def test_invalid_depth_is_recoverable_across_tabs_and_monitor_selection(self):
+    def test_expanded_sections_do_not_overlap_each_other_or_their_headers(self):
+        editor = self.editor
+        for name in editor.sections:
+            editor.toggle_section(name)
+        rows = [widget.grid_info()["row"] for widget in (*editor.sections.values(), *editor.headers.values())]
+        self.assertEqual(len(set(rows)), len(rows))
+        self.assertIs(editor.error.master, editor.glass.footer)
+
+    def test_pose_controls_share_one_page_and_reset_only_the_selected_pose(self):
+        editor = self.editor
+        self.assertEqual(len({editor.fields[key][1].master for key in
+                              ("x", "y", "depth", "yaw", "pitch", "roll")}), 1)
+        editor.fields["yaw"][0].set("23")
+        editor.fields["curvature"][0].set("12")
+        editor.field_change()
+        editor.reset_pose()
+        self.assertEqual(editor.data["Center"]["yaw"], 0)
+        self.assertEqual(editor.data["Center"]["curvature"], 12)
+        self.apply.assert_not_called()
+
+    def test_map_selection_drag_and_identify_are_draft_only(self):
+        editor = self.editor
+        editor.identify()
+        self.assertEqual(len(editor.canvas.find_withtag("identity")), 2 * len(editor.modes))
+        editor.hide_numbers()
+        self.assertFalse(editor.canvas.find_withtag("identity"))
+        editor.start_map_drag("Left", SimpleNamespace(x=1, y=1))
+        self.assertEqual(editor.selected.get(), "Left")
+        before = editor.data["Left"]["x"]
+        with patch.object(editor.map, "winfo_width", return_value=400):
+            editor.move_on_map(SimpleNamespace(x=21, y=1))
+        editor.finish_drag()
+        self.assertGreater(editor.data["Left"]["x"], before)
+        self.apply.assert_not_called()
+
+    def test_invalid_depth_is_recoverable_across_sections_and_monitor_selection(self):
         e = self.editor
         e.fields["depth"][0].set("")
-        e.notebook.select(2)
+        e.toggle_section("Display mode")
         e.submit()
         self.apply.assert_not_called()
         self.assertIn("Depth", e.error.cget("text"))
-        self.assertEqual(e.notebook.index("current"), 0)
+        self.assertTrue(e.fields["depth"][1].instate(["invalid"]))
         self.assertFalse(e.select("Right"))
         self.assertEqual(e.selected.get(), "Center")
         e.fields["depth"][0].set("12,5 cm")
@@ -425,7 +477,7 @@ class LayoutEditorTests(unittest.TestCase):
         e.fields["desktop_x"][0].set("3.5")
         e.submit()
         self.apply.assert_not_called()
-        self.assertEqual(e.notebook.index("current"), 2)
+        self.assertIn("Windows desktop position", e.expanded)
         e.fields["desktop_x"][0].set("")
         e.submit()
         self.apply.assert_called_once_with(e.data)

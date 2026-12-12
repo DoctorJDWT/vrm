@@ -140,6 +140,8 @@ def choose_windows():
         return True
     win32gui.EnumWindows(collect, None)
     root = tk.Tk()
+    from workspace_styles import theme
+    theme(root)
     root.title("Choose VRM windows")
     selections = []
     result = []
@@ -155,7 +157,7 @@ def choose_windows():
             return
         result.extend(selected)
         root.destroy()
-    ttk.Button(root, text="Open workspace", command=apply).grid(row=3, column=1, sticky="e", padx=12, pady=12)
+    ttk.Button(root, text="Open workspace", command=apply, style="Apply.TButton").grid(row=3, column=1, sticky="e", padx=12, pady=12)
     root.mainloop()
     return result
 
