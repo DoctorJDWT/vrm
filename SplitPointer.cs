@@ -20,6 +20,7 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
     private MouseButtons restorePressed;
     private Point panePointer;
     private Rectangle? previousClip;
+    private bool waitingForPane;
     private bool editing;
     private SnippingControls? snipping;
     private Rectangle? captureOrigin;
@@ -171,8 +172,7 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
             returnPoint = output.Location + output.Size / 2;
         var target = source.Location + source.Size / 2;
         DesktopInput.SetCursorPos(target.X, target.Y);
-        if (!source.Contains(Cursor.Position))
-            throw new InvalidOperationException("Windows could not move the pointer onto the virtual displays. Release it in the active app first.");
+        waitingForPane = !source.Contains(Cursor.Position);
 
         InstallHook();
         InstallKeyboardHook();
@@ -222,20 +222,30 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
         {
             Point point = *(Point*)data;
             int destination = PaneAt(point);
+            if (waitingForPane)
+            {
+                if (destination < 0) return CallNextHookEx(0, code, message, data);
+                waitingForPane = false;
+            }
             var pose = Volatile.Read(ref presentedPose);
-            if (pose != null && (destination < 0 || !manualPositions[destination]))
+            if (destination < 0 || (pose != null && !manualPositions[destination]))
             {
                 // Windows supplies the attempted move even at an unconnected edge.
                 Point previous = Cursor.Position;
                 int source = destination >= 0 && panes[destination].Source.Contains(previous) ? destination : PaneAt(previous);
-                if (source >= 0 && source != destination && !manualPositions[source])
+                bool automaticCrossing = pose != null && source >= 0 && !manualPositions[source];
+                if (source >= 0 && source != destination && (destination < 0 || automaticCrossing))
                 {
                     var bounds = panes[source].Source;
                     if (DesktopInput.ReadPointerClip() is Rectangle clip && clip.Contains(previous))
                     {
-                        if (crossingProjection?.Pose != pose)
-                            crossingProjection = new PointerProjection(pose, panes.Count);
-                        Point? crossing = crossingProjection.FindCrossing(source, previous, point, panes, manualPositions);
+                        Point? crossing = null;
+                        if (automaticCrossing && pose != null)
+                        {
+                            if (crossingProjection?.Pose != pose)
+                                crossingProjection = new PointerProjection(pose, panes.Count);
+                            crossing = crossingProjection.FindCrossing(source, previous, point, panes, manualPositions);
+                        }
                         var allowed = Rectangle.Intersect(bounds, clip);
                         Point target = crossing is Point landing && clip.Contains(landing)
                             ? landing

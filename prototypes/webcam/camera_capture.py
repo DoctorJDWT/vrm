@@ -12,14 +12,18 @@ def camera_worker(connection, index):
     with connection:
         try:
             connection.recv()
+            connection.send(None)  # Process startup and the driver call have independent stall deadlines.
             camera = cv2.VideoCapture(index, cv2.CAP_DSHOW)
             try:
                 opened = camera.isOpened()
                 if opened:
-                    camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-                    for prop, value in ((cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480),
+                    connection.send(None)  # DirectShow opened. Format negotiation can restart its graph.
+                    for prop, value in ((cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG")),
+                                        (cv2.CAP_PROP_FRAME_WIDTH, 640), (cv2.CAP_PROP_FRAME_HEIGHT, 480),
                                         (cv2.CAP_PROP_FPS, 30)):
-                        camera.set(prop, value)
+                        if camera.get(prop) != value:
+                            camera.set(prop, value)
+                        connection.send(None)
                 connection.send(opened)
                 while opened and connection.recv():
                     try:
@@ -35,7 +39,8 @@ def camera_worker(connection, index):
 
 class CameraCapture:
     """One outstanding frame per request. The owner can die even if DirectShow never returns."""
-    OPEN_TIMEOUT = 8.
+    OPEN_TIMEOUT = 12.
+    TOTAL_OPEN_TIMEOUT = 16.
     READ_TIMEOUT = 2.
 
     def __init__(self, index, stop):
@@ -52,12 +57,19 @@ class CameraCapture:
             child.close()
             win32job.AssignProcessToJobObject(self.job, self.process.sentinel)
             self.connection.send(True)
-            self.opened = self._receive(self.OPEN_TIMEOUT)
+            self.opened = self._wait_for_open()
         except BaseException:
             self.release()
             raise
         finally:
             child.close()
+
+    def _wait_for_open(self):
+        deadline = time.monotonic() + self.TOTAL_OPEN_TIMEOUT
+        while True:
+            opened = self._receive(min(self.OPEN_TIMEOUT, deadline - time.monotonic()))
+            if opened is not None:
+                return opened
 
     def _receive(self, timeout):
         deadline = time.monotonic() + timeout

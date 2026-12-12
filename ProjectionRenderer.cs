@@ -9,9 +9,13 @@ using Windows.Graphics.Capture;
 
 namespace Vrm;
 
+internal sealed record ProjectionPose(float[] Panes, System.Numerics.Vector4 Viewer);
+
 internal sealed class DisplayUnavailableException : Exception
 {
-    public DisplayUnavailableException(string message) : base(message) { }
+    public bool LayoutChanged { get; }
+    public DisplayUnavailableException(string message, bool layoutChanged = false) : base(message) =>
+        LayoutChanged = layoutChanged;
     public DisplayUnavailableException(int removalReason, Exception? operation)
         : base($"D3D11 device removed (0x{removalReason:X8}).", operation) => HResult = removalReason;
 }
@@ -40,7 +44,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
 
     public void Run(nint window, Size size, string display, IReadOnlyList<PaneLayout> layouts, int seconds,
         CancellationToken stop, bool tracked, SplitPointer? pointer, Func<bool> fpsVisible, Func<string?> cameraHideHint,
-        Func<float[]?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent,
+        Func<ProjectionPose?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent,
         Func<IDXGIAdapter1, (ID3D11Device, ID3D11DeviceContext)>? createDevice = null)
     {
         if (!GraphicsCaptureSession.IsSupported())
@@ -77,13 +81,18 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
 
     private void RenderFrames(nint window, Size size, string display, IReadOnlyList<PaneLayout> layouts, int seconds,
         CancellationToken stop, bool tracked, SplitPointer? pointer, Func<bool> fpsVisible, Func<string?> cameraHideHint,
-        Func<float[]?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent,
+        Func<ProjectionPose?> readPose, Func<bool> trackerEnded, Func<bool> displayChanged, Action firstPresent,
         IDXGIFactory2 factory, ID3D11Device device, ID3D11DeviceContext context, IDXGIAdapter1 adapter)
     {
         using var captureDevice = CaptureInterop.CreateWinRtDevice(device);
         bool mirrorsOutput = layouts[0].Screen.DeviceName == display;
         var signals = DisplaySignals.Read();
+        if (Environment.GetEnvironmentVariable("VRM_SDR_SOURCES") is { Length: > 0 } managed &&
+            DisplaySignals.EnsureSdr(layouts.Select(p => p.Screen.DeviceName)
+                .Where(name => name != display).Intersect(managed.Split(','), StringComparer.OrdinalIgnoreCase), signals))
+            throw new DisplayUnavailableException("Virtual desktop color mode changed to SDR.");
         var outputSignal = signals.GetValueOrDefault(display);
+        bool eightKOutput = (long)size.Width * size.Height >= 7680L * 4320;
         bool doubleQueue = Environment.GetEnvironmentVariable("VRM_BENCH_DOUBLE_PRESENT_QUEUE") switch
         {
             "1" => true,
@@ -114,14 +123,17 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         using var backBuffer = swapChain.GetBuffer<ID3D11Texture2D>(0);
         using var target = device.CreateRenderTargetView(backBuffer);
         using var background = tracked ? new WorkspaceBackground(device, size, Signal) : null;
+        TideVault? tideVault = null;
         using var liveBackground = tracked && Environment.GetEnvironmentVariable("VRM_WALLPAPER_WINDOW") is { Length: > 0 } title
             ? new WallpaperWindow(title, captureDevice, device, Signal) : null;
-        var desktopSignal = signals.GetValueOrDefault(layouts[0].Screen.DeviceName);
-        bool convertDesktopColor = zones != null && !mirrorsOutput &&
-            desktopSignal?.AdvancedColorEnabled == true && outputSignal?.AdvancedColorEnabled == false;
+        // The projector swap chain contains SDR pixels. Capture advanced-color
+        // desktops as float so highlights survive until their source white is applied.
+        var whiteScales = layouts.Select(layout => tracked &&
+            signals.GetValueOrDefault(layout.Screen.DeviceName) is { AdvancedColorEnabled: true } source
+                ? source.SdrWhiteScale : 0f).ToArray();
         int poseValues = layouts.Count * PaneScaler.PoseValuesPerPane;
         using var scaler = tracked || layouts.Any(pane => pane.Scales)
-            ? new PaneScaler(device, layouts.Count, convertDesktopColor ? desktopSignal!.SdrWhiteScale : null) : null;
+            ? new PaneScaler(device, layouts.Count, whiteScales) : null;
         using var cameraNotice = tracked ? new CameraHideNotice() : null;
         using var handSprite = zones != null ? new HandPointerSprite() : null;
         using var desktopDrag = zones != null ? new WallpaperWindow(null, captureDevice, device, Signal) : null;
@@ -129,6 +141,9 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         bool virtualMonitors = zones == null && tracked && interactiveVirtualLayout;
         bool profileCenter = virtualMonitors && Environment.GetEnvironmentVariable("VRM_PROFILE_CENTER_SELECTION") == "1";
         var centerSubmitTrace = profileCenter ? new List<(long Qpc, int Sequence)>(32768) : null;
+        var markerTrace = profileCenter ? new List<(int Id, long Submit)>(32768) : null;
+        var waitTrace = profileCenter ? new List<(bool Slot, long Start, long End, int Wake, bool Pending)>(65536) : null;
+        var presentationTrace = profileCenter ? new List<(long Submit, uint Last, FrameStatistics Stats, long Sample, int Status)>(32768) : null;
         int lastTracedCenterFrame = 0;
         bool capSideCapture = virtualMonitors && Environment.GetEnvironmentVariable("VRM_BENCH_SIDE_CAPTURE_60") == "1";
         bool staggerSides = virtualMonitors && Environment.GetEnvironmentVariable("VRM_BENCH_STAGGER_SIDES") == "1";
@@ -160,10 +175,11 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         string motionEvent = @"Local\VRMDesktopMotion-" + layouts[0].Screen.DeviceName.Split("DISPLAY")[^1];
         TimeSpan? outputInterval = refresh is double hz ? TimeSpan.FromSeconds(1 / hz) : null;
         using var desktop = zones == null ? null : new PaneCapture(layouts[0],captureDevice,device,Signal,
-            outputInterval,captureCursor:false,tracked:true, smoothCenter:true, captureScRgb: convertDesktopColor);
+            outputInterval,captureCursor:false,tracked:true, smoothCenter:true, captureScRgb: whiteScales[0] > 0);
         desktop?.Start();
-        if (convertDesktopColor)
-            Console.WriteLine($"Converting virtual desktop scRGB capture to SDR (reference white: {desktopSignal!.SdrWhiteScale * 80:0} nits).");
+        for (int index = 0; index < (zones == null ? layouts.Count : 1); index++)
+            if (whiteScales[index] > 0)
+                Console.WriteLine($"Converting {layouts[index].Screen.DeviceName} from scRGB to SDR at {whiteScales[index] * 80:0} nits reference white.");
         Console.WriteLine($"Projecting {size.Width} × {size.Height} on {display} via {adapter.Description1.Description} (LUID {adapter.Description1.Luid}).");
         using var gpuTimes = Environment.GetEnvironmentVariable("VRM_PROFILE_GPU") == "1" ? new GpuPassTimer(device) : null;
         try
@@ -189,6 +205,9 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     int ticks = (int)Math.Floor(refresh.Value / sourceHz.Value);
                     if (ticks >= 2) sideInterval = TimeSpan.FromSeconds((ticks - .1) / refresh.Value);
                 }
+                // Avoid producing redundant side captures at the faster physical cadence on 8K outputs.
+                else if (virtualMonitors && eightKOutput && panes.Count > 0 && refresh is > 0 && sourceHz is > 0 && sourceHz < refresh)
+                    sideInterval = TimeSpan.FromSeconds(1 / sourceHz.Value);
                 PaneCapture pane;
                 for (int attempt = 0; ; attempt++)
                 {
@@ -197,9 +216,10 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                         pane = new PaneCapture(layout, captureDevice, device, Signal,
                             panes.Count == 0 || interactiveVirtualLayout ? outputInterval : null,
                             captureCursor: !mirrorsOutput, tracked: tracked,
-                            smoothCenter: tracked && panes.Count == 0 && refresh is double outputHz &&
+                            // At 8K, retaining an older capture reduces the number of new game frames delivered.
+                            smoothCenter: tracked && panes.Count == 0 && !(virtualMonitors && eightKOutput) && refresh is double outputHz &&
                                 sourceHz is double centerHz && Math.Abs(outputHz-centerHz) < 0.5,
-                            sideInterval: sideInterval, profileSelection: profileCenter && panes.Count == 0,
+                            sideInterval: sideInterval, captureScRgb: whiteScales[panes.Count] > 0, profileSelection: profileCenter && panes.Count == 0,
                             allowCaptureLead: virtualMonitors && panes.Count == 0);
                         break;
                     }
@@ -233,6 +253,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             int reportCenter = 0, reportPresents = 0;
             CenterSelectionSnapshot previousSelection = profileCenter ? CenterSelectionSnapshot.Read(panes[0]) : default;
             var previousPaneFrames = pacing == null ? null : new int[panes.Count];
+            var sideRates = pacing == null ? null : new double[panes.Count - 1];
             int priority = 0, priorityPresents = 0, reportPriorityPresents = 0, reportPriorityArrivals = 0;
             TimeSpan? priorityTimestamp = null;
             TimeSpan nextFocusCheck = TimeSpan.Zero;
@@ -302,7 +323,8 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                                 requested, pacing.SideRate, staggerSides);
                             if (i == 0 && priority != 0 && rate > 0 && !staggerSides)
                                 Console.WriteLine($"Center capture budget while another pane has priority: {cap} FPS.");
-                            long period = cap > 0 && cap < outputFps ? Stopwatch.Frequency / cap : 0;
+                            long period = CenterFramePacing.SelectionPeriod(cap, outputFps,
+                                i == 0 || staggerSides ? TimeSpan.Zero : panes[i].CaptureInterval, Stopwatch.Frequency);
                             if (period == panePeriods![i]) continue;
                             panePeriods[i] = period;
                             paneDue[i] = start + period * i / paneDue.Length;
@@ -343,14 +365,17 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     }
                     int timeout = sideDeadline == long.MaxValue ? 100 : (int)Math.Clamp(
                         Math.Ceiling(Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), sideDeadline).TotalMilliseconds), 0, 100);
+                    long waitStart = waitTrace == null ? 0 : Stopwatch.GetTimestamp();
                     int wake = WaitHandle.WaitAny(captureSignals, timeout);
+                    if (waitTrace is { Count: < 65536 })
+                        waitTrace.Add((false, waitStart, Stopwatch.GetTimestamp(), wake, panes[0].HasPendingFrame));
                     if (wake == 0) break;
                     pending = wake == 1 || Stopwatch.GetTimestamp() >= sideDeadline;
                 }
                 bool showFps = tracked && fpsVisible();
                 bool fpsChanged = showFps != drawnFps;
-                string? cameraHint = cameraHideHint();
                 bool hidden = pointer?.Hidden == true || zones?.Hidden == true;
+                string? cameraHint = hidden ? cameraHideHint() : null;
                 var handPointer = hidden ? null : zones?.Gestures.VisiblePointer;
                 var gestureScales = zones?.GestureScales;
                 var drag = hidden ? null : zones?.Preview;
@@ -362,8 +387,11 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     continue;
                 if (!slotAvailable)
                 {
-                    long waitStart = slotWait == null ? 0 : Stopwatch.GetTimestamp();
-                    slotAvailable = WaitHandle.WaitAny(presentSignals, 100) == 1;
+                    long waitStart = slotWait == null && waitTrace == null ? 0 : Stopwatch.GetTimestamp();
+                    int wake = WaitHandle.WaitAny(presentSignals, 100);
+                    slotAvailable = wake == 1;
+                    if (waitTrace is { Count: < 65536 })
+                        waitTrace.Add((true, waitStart, Stopwatch.GetTimestamp(), wake, panes[0].HasPendingFrame));
                     slotWait?.Add(Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds, elapsed.Elapsed.TotalSeconds);
                     if (!slotAvailable)
                         continue;
@@ -395,7 +423,9 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     pending |= desktop?.HasRetainedFrame == true;
                 }
                 captureWork?.Add(Stopwatch.GetElapsedTime(captureStart).TotalMilliseconds, elapsed.Elapsed.TotalSeconds);
-                var pose = readPose();
+                var frame = readPose();
+                var pose = frame?.Panes;
+                var viewer = frame?.Viewer ?? default;
                 if (tracked && trackerEnded())
                     throw new InvalidOperationException("The webcam tracking process ended.");
                 if (tracked && pose == null)
@@ -421,7 +451,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     if (zones == null && EventWaitHandle.TryOpenExisting(motionEvent, out var activeProbe))
                     {
                         activeProbe.Dispose();
-                        probe ??= new MotionProbe(device);
+                        probe ??= new MotionProbe(device, markerTrace);
                     }
                     else if (probe != null)
                     {
@@ -434,6 +464,8 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 }
                 bool backgroundChanged = background?.Update() == true;
                 backgroundChanged |= liveBackground?.Update(context, sampleDue) == true;
+                bool sceneActive = viewer.W > 0;
+                backgroundChanged |= sceneActive ? tideVault?.Viewer != viewer : tideVault != null;
                 if (hidden != drawnHidden)
                 {
                     Console.WriteLine(hidden ? "Hiding monitors." : "Revealing monitors.");
@@ -450,7 +482,18 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     continue;
 
                 gpuTimes?.Begin(context, sampleTime);
-                if (liveBackground?.View is { } wallpaper)
+                if (!sceneActive && tideVault != null)
+                {
+                    tideVault.Dispose();
+                    tideVault = null;
+                }
+                if (sceneActive)
+                {
+                    tideVault ??= new TideVault(device, size);
+                    tideVault.Render(context, viewer);
+                    scaler!.Draw(context, target, tideVault.View, new Rectangle(Point.Empty, size));
+                }
+                else if (liveBackground?.View is { } wallpaper)
                     scaler!.Draw(context, target, wallpaper, new Rectangle(Point.Empty, size));
                 else if (background?.Texture is { } picture)
                     context.CopyResource(backBuffer, picture);
@@ -494,9 +537,9 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                         bool lifted = drag is { Desktop: false } && drag.Zone == index && dragView != null;
                         if (!lifted && surface is { } app && (zones.MainZone != index || desktop!.Frames > 0))
                             scaler!.DrawTracked(context, (uint)index, app, showFps ? counters[index].View : null,
-                                curved, scRgb: convertDesktopColor && zones.MainZone == index);
+                                curved, sdrWhiteScale: zones.MainZone == index ? whiteScales[0] : 0);
                         else
-                            scaler!.DrawGlass(context,(uint)index,curved,liveBackground?.View ?? background?.View(device));
+                            scaler!.DrawGlass(context,(uint)index,curved,tideVault?.View ?? liveBackground?.View ?? background?.View(device));
                         continue;
                     }
                     var pane = panes[index];
@@ -505,7 +548,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     var area = pane.Layout.Destination;
                     if (tracked)
                         scaler!.DrawTracked(context, (uint)index, pane.ScaledView!, showFps ? counters[index].View : null,
-                            PaneScaler.IsCurved(pose!, index));
+                            PaneScaler.IsCurved(pose!, index), whiteScales[index]);
                     else if (pane.ScaledView is { } view)
                         scaler!.Draw(context, target, view, area);
                     else
@@ -531,6 +574,11 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 slotAvailable = false;
                 if (result.Code == 0)
                 {
+                    if (presentationTrace is { Count: < 32768 })
+                    {
+                        var status = swapChain.GetFrameStatistics(out var stats);
+                        presentationTrace.Add((submit, swapChain.LastPresentCount, stats, Stopwatch.GetTimestamp(), status.Code));
+                    }
                     if (progress == 0 && pose != null)
                     {
                         pointer?.PresentPose(pose);
@@ -569,12 +617,14 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                         double busiestOther = 0;
                         for (int i = 0; i < panes.Count; i++)
                         {
-                            int frames = panes[i].Frames;
+                            int frames = counters[i].TotalPresented;
                             double fps = (frames - previousPaneFrames![i]) / interval;
                             previousPaneFrames[i] = frames;
+                            if (i > 0) sideRates![i - 1] = fps;
                             busiestOther = Math.Max(busiestOther, CenterFramePacing.ThrottleableRate(
                                 i, priority, fps, availableFps![i], appliedCenterGoal));
                         }
+                        Console.WriteLine($"Distinct side frames/s (source order): {string.Join(", ", sideRates!.Select(rate => rate.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)))}.");
                         int priorityArrivals = panes[priority].Arrivals;
                         int priorityFrames = priority == 0 ? centerPresents - reportCenter : priorityPresents - reportPriorityPresents;
                         if (!priorityChanged)
@@ -620,15 +670,25 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             }
             Console.WriteLine($"Presented {presents} frames in {elapsed.Elapsed.TotalSeconds:F2}s. Distinct center capture timestamps submitted: {centerPresents}.");
             if (panes.Count != 0) panes[0].ReportSelectionTrace();
+            if (waitTrace != null)
+                foreach (var row in waitTrace)
+                    Console.WriteLine($"Render wait: {(row.Slot ? "slot" : "capture")},{row.Start},{row.End},{row.Wake},{(row.Pending ? 1 : 0)}");
             if (centerSubmitTrace != null)
                 foreach (var row in centerSubmitTrace)
                     Console.WriteLine($"Center submit: {row.Qpc},{row.Sequence}");
+            if (markerTrace != null)
+                foreach (var row in markerTrace)
+                    Console.WriteLine($"Center marker submit: {row.Id},{row.Submit}");
+            if (presentationTrace != null)
+                foreach (var row in presentationTrace)
+                    Console.WriteLine($"DXGI present: {row.Submit},{row.Last},{row.Stats.PresentCount},{row.Stats.PresentRefreshCount},{row.Stats.SyncRefreshCount},{row.Stats.SyncQPCTime},{row.Sample},{row.Status}");
             foreach (var pane in panes)
             {
                 Console.WriteLine($"{pane.Layout.Screen.DeviceName}: {pane.Frames} captured, {pane.Superseded} superseded before composition, {pane.RetainedForNextPresent} retained for the following refresh.");
                 pane.Dispose();
             }
             probe?.Dispose();
+            tideVault?.Dispose();
             zoneProbe?.Dispose();
             foreach (var captured in windows) captured.Dispose();
             foreach (var counter in counters) counter.Dispose();

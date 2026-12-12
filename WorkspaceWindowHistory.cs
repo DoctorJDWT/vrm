@@ -1,5 +1,4 @@
-using System.ComponentModel;
-using System.Diagnostics;
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,10 +21,13 @@ internal sealed class WorkspaceWindowHistory : IDisposable
     private readonly Dictionary<nint, (uint Pid, string App, string Title, string TitleHash)> identities = [];
     private readonly Dictionary<nint, (uint Pid, Guid Id)> attached = [];
     private readonly Dictionary<nint, PendingMove> pending = [];
-    private bool dirty, writeErrorLogged;
+    private readonly string historyPath;
+    private readonly Func<string, FileStream> createFile;
+    private Task<bool>? pendingWrite;
+    private bool dirty, writeErrorLogged, frozen;
 
     private sealed record SavedWindow(Guid Id, string App, string Title, string Role,
-        int X, int Y, int Width, int Height, bool Maximized);
+        int X, int Y, int Width, int Height, bool Maximized, bool RestoreRole = false);
 
     private sealed record OpenWindow(nint Handle, uint Pid, string App, string Title,
         string Role, Screen Screen, WindowPlacement Placement);
@@ -52,19 +54,22 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         var screens = panes.ToDictionary(pane => pane.Screen.DeviceName, pane => pane.Screen, StringComparer.OrdinalIgnoreCase);
         var monitors = devices.Where(pair => screens.ContainsKey(pair.Value))
             .ToDictionary(pair => pair.Key, pair => screens[pair.Value]);
-        return monitors.Count == 0 ? null : new WorkspaceWindowHistory(monitors, identify);
+        return monitors.Count == 0 ? null : new WorkspaceWindowHistory(monitors, identify, HistoryPath, File.Create);
     }
 
-    private WorkspaceWindowHistory(Dictionary<string, Screen> monitors, Func<nint, (uint Pid, string Title)?> identify)
+    internal WorkspaceWindowHistory(Dictionary<string, Screen> monitors, Func<nint, (uint Pid, string Title)?> identify,
+        string historyPath, Func<string, FileStream> createFile)
     {
         this.monitors = monitors;
         this.identify = identify;
+        this.historyPath = historyPath;
+        this.createFile = createFile;
         roles = monitors.ToDictionary(pair => pair.Value.DeviceName, pair => pair.Key, StringComparer.OrdinalIgnoreCase);
         if (Environment.GetEnvironmentVariable("VRM_WORKSPACE_READY_EVENT") is { Length: > 0 } signal)
             ready = EventWaitHandle.OpenExisting(signal);
         try
         {
-            using var file = File.OpenRead(HistoryPath);
+            using var file = File.OpenRead(historyPath);
             foreach (var window in JsonSerializer.Deserialize<SavedWindow[]>(file) ?? [])
                 if (window is { Width: > 0, Height: > 0, App.Length: > 0, Title.Length: > 0, Role.Length: > 0 })
                     saved[window.Id] = window;
@@ -84,6 +89,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
 
     private void Scan(bool restoreNewWindows)
     {
+        if (frozen) return;
         // Windows can relocate every window to a surviving display when an adapter disappears.
         // Preserve the last positions from the intact workspace in that case.
         var active = Screen.AllScreens.ToDictionary(screen => screen.DeviceName, StringComparer.OrdinalIgnoreCase);
@@ -136,7 +142,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
 
         if (restoreNewWindows && windows.Exists(window => !attached.ContainsKey(window.Handle)))
             AttachNewWindows(windows);
-        Save();
+        QueueSave();
     }
 
     private void AttachNewWindows(List<OpenWindow> windows)
@@ -162,9 +168,10 @@ internal sealed class WorkspaceWindowHistory : IDisposable
                 continue;
             var id = prior?.Id ?? Guid.NewGuid();
             attached[window.Handle] = (window.Pid, id);
-            if (prior is null)
+            if (prior is null || (!prior.RestoreRole && HasChosenFullscreenMonitor(window, prior)))
                 Remember(window, id);
-            else if (monitors.TryGetValue(prior.Role, out var target) && Capture(window, id) with { Title = prior.Title } != prior)
+            else if (monitors.TryGetValue(prior.Role, out var target) &&
+                Capture(window, id) with { Title = prior.Title, RestoreRole = prior.RestoreRole } != prior)
             {
                 Restore(window, prior, target);
                 pending[window.Handle] = new(prior, 1);
@@ -177,7 +184,8 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         if (!pending.TryGetValue(window.Handle, out var move))
             return true;
         var observed = Capture(window, move.Target.Id) with { Title = move.Target.Title };
-        if ((observed.Role == move.Target.Role && observed.Maximized == move.Target.Maximized) ||
+        if ((!move.Target.RestoreRole && HasChosenFullscreenMonitor(window, move.Target)) ||
+            (observed.Role == move.Target.Role && observed.Maximized == move.Target.Maximized) ||
             (move.LastObserved is not null && observed != move.LastObserved))
         {
             pending.Remove(window.Handle);
@@ -197,6 +205,10 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         }
         return false;
     }
+
+    private static bool HasChosenFullscreenMonitor(OpenWindow window, SavedWindow prior) =>
+        window.Role != "Center" && window.Role != prior.Role &&
+        (IsZoomed(window.Handle) || IsBorderlessFullscreen(window.Handle, window.Screen));
 
     private void Remember(OpenWindow window, Guid id)
     {
@@ -220,6 +232,18 @@ internal sealed class WorkspaceWindowHistory : IDisposable
 
     private static void Restore(OpenWindow window, SavedWindow prior, Screen target)
     {
+        bool fullscreen = IsBorderlessFullscreen(window.Handle, window.Screen);
+        bool savedMonitorSize = prior.X == 0 && prior.Y == 0 && !prior.Maximized &&
+            new Size(prior.Width, prior.Height) == target.Bounds.Size && IsNormalPopup(window.Handle);
+        if (fullscreen || savedMonitorSize)
+        {
+            if (!fullscreen || target.DeviceName != window.Screen.DeviceName)
+            {
+                var bounds = target.Bounds;
+                SetWindowPos(window.Handle, 0, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x4214);
+            }
+            return;
+        }
         Rectangle work = target.WorkingArea;
         if (work.Width < 1 || work.Height < 1)
             return;
@@ -247,42 +271,96 @@ internal sealed class WorkspaceWindowHistory : IDisposable
 
     private static string? AppIdentity(uint pid)
     {
-        try
-        {
-            using var process = Process.GetProcessById((int)pid);
-            var path = process.MainModule?.FileName;
-            return path is null ? null : Hash(path.ToUpperInvariant());
-        }
-        catch (Exception error) when (error is Win32Exception or ArgumentException or InvalidOperationException or NotSupportedException)
-        {
-            return null; // The app already exited or does not expose its executable to this process.
-        }
+        // This runs on the thread that receives low-level mouse and keyboard hooks.
+        // Module enumeration can sleep and retry on protected game processes.
+        const uint queryLimitedInformation = 0x1000;
+        using var process = OpenProcess(queryLimitedInformation, false, pid);
+        if (process.IsInvalid) return null;
+        int length = 32768;
+        var path = new StringBuilder(length);
+        return QueryFullProcessImageName(process, 0, path, ref length)
+            ? Hash(path.ToString().ToUpperInvariant()) : null;
     }
+
+    [DllImport("kernel32.dll")]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, uint flags, StringBuilder path, ref int length);
 
     private static string Hash(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
-    private void Save()
+    private void QueueSave()
     {
-        if (!dirty)
-            return;
-        string temporary = HistoryPath + ".tmp";
+        if (pendingWrite is { IsCompleted: false }) return;
+        FinishWrite();
+        if (!dirty) return;
+
+        // Only the UI thread accesses saved. Records in this snapshot are immutable.
+        var snapshot = saved.Values.ToArray();
+        pendingWrite = Task.Run(() => Write(snapshot));
+        dirty = false;
+    }
+
+    private void FinishWrite()
+    {
+        if (pendingWrite is null) return;
+        if (!pendingWrite.GetAwaiter().GetResult()) dirty = true;
+        pendingWrite = null;
+    }
+
+    private bool Write(SavedWindow[] snapshot)
+    {
+        string temporary = historyPath + ".tmp";
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(HistoryPath)!);
-            using (var file = File.Create(temporary))
+            Directory.CreateDirectory(Path.GetDirectoryName(historyPath)!);
+            using (var file = createFile(temporary))
             {
-                JsonSerializer.Serialize(file, saved.Values);
+                JsonSerializer.Serialize(file, snapshot);
                 file.Flush(flushToDisk: true);
             }
-            File.Move(temporary, HistoryPath, overwrite: true);
-            dirty = writeErrorLogged = false;
+            File.Move(temporary, historyPath, overwrite: true);
+            writeErrorLogged = false;
+            return true;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             if (!writeErrorLogged)
                 Console.Error.WriteLine($"Could not save VRM window placements: {error.Message}");
             writeErrorLogged = true;
+            return false;
         }
+    }
+
+    internal void Freeze()
+    {
+        if (frozen) return;
+        frozen = true;
+        timer.Stop();
+        foreach (var match in attached.Values)
+        {
+            if (saved.TryGetValue(match.Id, out var window) && !window.RestoreRole)
+            {
+                saved[match.Id] = window with { RestoreRole = true };
+                dirty = true;
+            }
+        }
+        Flush();
+    }
+
+    private void Flush()
+    {
+        FinishWrite();
+        if (dirty) dirty = !Write(saved.Values.ToArray());
+    }
+
+    internal void ResumeAfterCanceledShutdown()
+    {
+        attached.Clear();
+        pending.Clear();
+        frozen = false;
+        timer.Start();
     }
 
     public void Dispose()
@@ -291,6 +369,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         ready?.Dispose();
         if (attached.Count != 0 || dirty)
             Scan(restoreNewWindows: false);
+        Flush();
     }
 
     [DllImport("user32.dll")]

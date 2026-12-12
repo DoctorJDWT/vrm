@@ -1,11 +1,13 @@
-"""Durable recovery for a workspace entered from one active physical display."""
+"""Durable recovery for workspace display changes."""
 from contextlib import contextmanager, ExitStack
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 import winreg
 
@@ -20,9 +22,98 @@ PATH = Path(os.environ["LOCALAPPDATA"]) / "VRM" / "desktop-recovery.json"
 MODE_FIELDS = ("Position_x", "Position_y", "PelsWidth", "PelsHeight", "DisplayOrientation",
                "DisplayFrequency", "DisplayFlags", "DisplayFixedOutput", "BitsPerPel", "Fields")
 
+# GDI reports which fields it populated, but applying a mode requires explicitly
+# selecting every saved dimension we subsequently verify.
+RESTORE_FIELDS = (win32con.DM_POSITION | win32con.DM_PELSWIDTH | win32con.DM_PELSHEIGHT
+                  | win32con.DM_DISPLAYORIENTATION | win32con.DM_DISPLAYFREQUENCY)
+
+
+class DisplayTransitionError(RuntimeError):
+    """The saved desktop could not be applied to the current display enumeration."""
+
+
+RESTORE_TIMEOUT = 15
+
+
+def retry_display_transition(operation, *args, **kwargs):
+    deadline = time.monotonic() + RESTORE_TIMEOUT
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except (DisplayTransitionError, pywintypes.error) as error:
+            if isinstance(error, pywintypes.error) and error.winerror not in (6, 31, 1167):
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.75)
+
+
+DRIVER_SETTINGS = Path("C:/VirtualDisplayDriver/vdd_settings.xml")
+MONITOR_COUNT = re.compile(rb"<monitors>\s*<count>\s*(\d+)\s*</count>")
+
+
+def restore_driver_count(path, journal):
+    if not journal.exists():
+        return
+    original = journal.read_bytes()
+    if not original.isdigit() or len(original) > 10:
+        raise ValueError("Invalid saved virtual display count.")
+    replacement = b"1".ljust(len(original))
+    if path.exists():
+        with path.open("r+b", buffering=0) as stream:
+            field = MONITOR_COUNT.search(stream.read())
+            if field:
+                stream.seek(field.start(1))
+                if stream.read(len(replacement)) == replacement and field[1] == b"1":
+                    stream.seek(field.start(1))
+                    stream.write(original)
+    journal.unlink()
+
+
+@contextmanager
+def single_head_driver(path=DRIVER_SETTINGS, journal=None):
+    # Each adapter reads the shared count when its driver starts. Journal the
+    # field before changing it so the existing desktop watchdog can undo it.
+    journal = journal or PATH.with_name("driver-count-recovery")
+    restore_driver_count(path, journal)
+    if not path.exists():
+        yield
+        return
+    with path.open("rb") as stream:
+        field = MONITOR_COUNT.search(stream.read())
+    if not field or len(field[1]) > 10:
+        raise RuntimeError("Could not locate the Virtual Display Driver monitor count.")
+    original = field[1]
+    if int(original) == 1:
+        yield
+        return
+    with tempfile.NamedTemporaryFile(dir=journal.parent, delete=False) as record:
+        record.write(original)
+        temp = Path(record.name)
+    try:
+        os.replace(temp, journal)
+    finally:
+        temp.unlink(missing_ok=True)
+    try:
+        with path.open("r+b", buffering=0) as stream:
+            stream.seek(field.start(1))
+            if stream.read(len(original)) != original:
+                raise RuntimeError("Virtual Display Driver settings changed during startup.")
+            stream.seek(field.start(1))
+            stream.write(b"1".ljust(len(original)))
+        yield
+    finally:
+        restore_driver_count(path, journal)
+
 
 def monitor_id(name):
-    return win32api.EnumDisplayDevices(name, 0, 1).DeviceID.casefold()
+    # Inactive monitors can precede the attached target in GDI's enumeration.
+    index = 0
+    while True:
+        device = win32api.EnumDisplayDevices(name, index, 1)
+        if device.StateFlags & 1:
+            return device.DeviceID.casefold()
+        index += 1
 
 
 def login_recovery(enabled):
@@ -42,11 +133,35 @@ def login_recovery(enabled):
                 pass
 
 
+def desktop_cursor(timeout=60):
+    """Get the pointer on the input desktop, allowing for sign-in and secure desktop transitions."""
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    waiting = False
+    while True:
+        try:
+            return win32api.GetCursorPos()
+        except pywintypes.error as error:
+            if error.winerror != 5 or (deadline is not None and time.monotonic() >= deadline):
+                raise
+            if not waiting:
+                print("Waiting for access to the Windows input desktop.", flush=True)
+                waiting = True
+            time.sleep(.5)
+
+
 def write(output, groups, physical, pointer):
     record = {"id": uuid.uuid4().hex, "monitor": monitor_id(output), "groups": list(groups),
               "mode": {key: getattr(physical, key) for key in MODE_FIELDS}, "pointer": list(pointer)}
-    PATH.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=PATH.parent, delete=False) as f:
+    write_record(PATH, record)
+
+
+def physical_path():
+    return PATH.with_name("physical-displays-recovery.json")
+
+
+def write_record(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
         tmp = Path(f.name)
         try:
             json.dump(record, f)
@@ -57,7 +172,7 @@ def write(output, groups, physical, pointer):
             tmp.unlink(missing_ok=True)
             raise
     try:
-        os.replace(tmp, PATH)
+        os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     login_recovery(True)
@@ -66,10 +181,135 @@ def write(output, groups, physical, pointer):
                       "--watch", str(os.getpid()), record["id"]], creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def restore(session, windows=()):
+def clear_record(path):
+    path.unlink(missing_ok=True)
+    if not PATH.exists() and not physical_path().exists():
+        login_recovery(False)
+
+
+def restore_physical_displays(session):
+    retry_display_transition(_restore_physical_displays, session)
+
+
+def _restore_physical_displays(session):
+    path = physical_path()
+    if not path.exists():
+        return
+    record = json.loads(path.read_text(encoding="utf-8"))
+    devices = session.adapters()
+    groups = session.virtual_groups(devices)
+    virtual = {name for names in groups.values() for name in names}
+    names = {}
+    for device in devices:
+        if device.DeviceName in virtual:
+            continue
+        try:
+            names[monitor_id(device.DeviceName)] = device.DeviceName
+        except pywintypes.error:
+            continue
+    by_key = {device.DeviceKey: device.DeviceName for device in devices if device.DeviceName not in virtual
+              and hasattr(device, "DeviceKey")}
+    for saved in record["displays"]:
+        if saved["monitor"] not in names and saved.get("source_key") in by_key:
+            names[saved["monitor"]] = by_key[saved["source_key"]]
+    if any(saved["monitor"] not in names for saved in record["displays"]):
+        raise DisplayTransitionError("Reconnect the original physical monitors to restore your desktop arrangement.")
+    expected = {}
+    for saved in sorted(record["displays"], key=lambda item: not item["primary"]):
+        name = names[saved["monitor"]]
+        mode = win32api.EnumDisplaySettings(name, 0)
+        for key in MODE_FIELDS:
+            setattr(mode, key, saved["mode"][key])
+        mode.Fields |= RESTORE_FIELDS
+        expected[name] = mode
+        session.stage(name, mode, saved["primary"])
+    session.commit()
+    active = session.displays()
+    for saved in record["displays"]:
+        name = names[saved["monitor"]]
+        if (name not in active or bool(active[name]["Flags"] & 1) != saved["primary"]
+                or monitor_id(name) != saved["monitor"]):
+            raise DisplayTransitionError("Windows did not restore the original physical display arrangement.")
+        verify_mode(name, expected[name])
+    clear_record(path)
+
+
+@contextmanager
+def isolate_physical_displays(session):
+    current = session.displays()
+    if physical_path().exists():
+        record = json.loads(physical_path().read_text(encoding="utf-8"))
+        record["id"] = uuid.uuid4().hex
+        write_record(physical_path(), record)
+        try:
+            yield
+        finally:
+            if PATH.exists():
+                restore(session)
+            restore_physical_displays(session)
+        return
+    groups = session.virtual_groups()
+    virtual = {name for names in groups.values() for name in names}
+    physical = current.keys() - virtual
+    if len(physical) <= 1:
+        yield
+        return
+    primary = next((name for name in physical if current[name]["Flags"] & 1), None)
+    if primary is None or current.keys() & virtual:
+        raise RuntimeError("Restore the physical primary display before starting VRM.")
+    preference = PATH.with_name("physical-output.json")
+    preferred = json.loads(preference.read_text(encoding="utf-8")) if preference.exists() else None
+    output = next((name for name in physical if preferred and monitor_id(name) == preferred), primary)
+    record = {"id": uuid.uuid4().hex, "output": monitor_id(output), "displays": []}
+    source_keys = {device.DeviceName: device.DeviceKey for device in session.adapters()}
+    for name in sorted(physical):
+        mode = win32api.EnumDisplaySettings(name, -1)
+        record["displays"].append({"monitor": monitor_id(name), "primary": name == primary,
+                                   "source_key": source_keys[name],
+                                   "mode": {key: getattr(mode, key) for key in MODE_FIELDS}})
+    write_record(physical_path(), record)
+    try:
+        if output != primary:
+            mode = win32api.EnumDisplaySettings(output, -1)
+            mode.Position_x = mode.Position_y = 0
+            mode.Fields |= win32con.DM_POSITION
+            session.stage(output, mode, True)
+        for name in sorted(physical - {output}):
+            session.detach(name)
+        session.commit()
+        if set(session.displays()) != {output}:
+            raise RuntimeError("Windows could not temporarily disable the additional physical displays.")
+        print("Temporarily disabled additional physical displays for VRM.", flush=True)
+        yield
+    finally:
+        if PATH.exists():
+            restore(session)
+        restore_physical_displays(session)
+
+
+def restore(session, windows=(), *, keep_virtual=False, retain_record=False):
+    restore_driver_count(DRIVER_SETTINGS, PATH.with_name("driver-count-recovery"))
+    applying = False
+
+    def attempt():
+        nonlocal applying
+        accept_existing = not applying
+        applying = True
+        _restore(session, windows, keep_virtual=keep_virtual, retain_record=retain_record, accept_existing=accept_existing)
+
+    retry_display_transition(attempt)
+
+
+def _restore(session, windows, *, keep_virtual, retain_record, accept_existing):
     if not PATH.exists():
         return
     record = json.loads(PATH.read_text(encoding="utf-8"))
+    # The outer snapshot identifies the physical primary even when an older
+    # journal was written using an inactive monitor returned first by GDI.
+    outer = None
+    if physical_path().exists():
+        outer = json.loads(physical_path().read_text(encoding="utf-8"))
+        record["monitor"] = outer.get("output") or next(saved["monitor"] for saved in outer["displays"] if saved["primary"])
     devices = session.adapters()
     groups = session.virtual_groups(devices)
     virtual = {name for names in groups.values() for name in names}
@@ -84,32 +324,64 @@ def restore(session, windows=()):
         except pywintypes.error:
             continue
     if output is None:
-        raise RuntimeError("Reconnect the physical monitor used to start VRM, then choose Restore physical desktop.")
-    owned = set(record["groups"]) | set(session.persistent_groups(groups))
+        raise DisplayTransitionError("Reconnect the physical monitor used to start VRM, then choose Restore physical desktop.")
+    owned = set(record["groups"]) | set(session.persistent_groups(groups, slots=session.ALL_SIDE_SLOTS))
     # Setup may have registered the dedicated center adapter after the snapshot.
     owned.update(session.persistent_groups(groups, slots=(session.PERSISTENT_CENTER_SLOT,)))
     sources = {name for key in owned for name in groups.get(key, ())}
-    if set(session.displays()) - sources - {output}:
-        raise RuntimeError("An additional display is active. Disconnect it and retry desktop recovery.")
+    virtual_sources = set(sources)
+    active = session.displays()
+    extra = set(active) - sources - {output}
+    if outer and extra:
+        saved_sides = {saved["monitor"] for saved in outer["displays"] if saved["monitor"] != record["monitor"]}
+        for name in extra.copy():
+            if name not in virtual and monitor_id(name) in saved_sides:
+                sources.add(name)
+                extra.remove(name)
+    if extra:
+        # An already-restored physical desktop may have been reconfigured by the
+        # user since an older VRM session exited. Keep that newer arrangement.
+        known_physical = {device.DeviceName for device in devices} - virtual
+        if (accept_existing and output in active and active[output].get("Flags", 0) & 1
+                and set(active) <= known_physical):
+            if not (keep_virtual or retain_record):
+                clear_record(PATH)
+            return
+        if extra - known_physical or outer:
+            raise RuntimeError("An additional display is active. Disconnect it and retry desktop recovery.")
     mode = win32api.EnumDisplaySettings(output, 0)
     for key in MODE_FIELDS:
         setattr(mode, key, record["mode"][key])
-    original = {name: win32api.EnumDisplaySettings(name, 0) for name in sources}
-    mode.Fields |= win32con.DM_POSITION
+    if keep_virtual:
+        sources -= virtual_sources
+    original = {name: win32api.EnumDisplaySettings(name, -1) for name in sources & set(active)}
+    mode.Fields |= RESTORE_FIELDS
     session.restore_session(output, mode, original, windows, tuple(record["pointer"]))
-    finish(session, output, mode)
-
-
-def finish(session, output, expected):
+    # PnP can re-enable owned heads, change their GDI names, or reset the
+    # physical mode after commit. Retry from fresh identities in each case.
     active = session.displays()
-    if set(active) != {output} or not active[output]["Flags"] & 1:
-        raise RuntimeError("Windows has not restored the physical primary display. Retry Restore physical desktop.")
+    allowed = extra.copy()
+    if keep_virtual:
+        groups = session.virtual_groups()
+        allowed.update(name for key in owned for name in groups.get(key, ()))
+    physical = active.keys() - allowed
+    if len(physical) != 1:
+        raise DisplayTransitionError(f"Windows has not restored the physical primary display. Active displays: {list(active)}")
+    name = next(iter(physical))
+    if monitor_id(name) != record["monitor"] or (not keep_virtual and not active[name]["Flags"] & 1):
+        raise DisplayTransitionError("Windows has not restored the selected physical primary display.")
+    if not keep_virtual:
+        verify_mode(name, mode)
+        if not retain_record:
+            clear_record(PATH)
+
+
+def verify_mode(output, expected):
     actual = win32api.EnumDisplaySettings(output, -1)
     for key in ("Position_x", "Position_y", "PelsWidth", "PelsHeight", "DisplayOrientation", "DisplayFrequency"):
         if getattr(actual, key) != getattr(expected, key):
-            raise RuntimeError(f"Windows did not restore {key} on the physical monitor. Recovery was saved for retry.")
-    login_recovery(False)
-    PATH.unlink(missing_ok=True)
+            raise DisplayTransitionError(f"Windows did not restore {key} on {output}: expected {getattr(expected, key)}, "
+                                         f"got {getattr(actual, key)}. Recovery was saved for retry.")
 
 
 def wait_for_host(pid):
@@ -126,42 +398,65 @@ def wait_for_host(pid):
 
 
 @contextmanager
-def session_guard(session, args):
+def session_guard(session, args, startup=None):
     """Recover under the session mutex, then yield a stop event for an interactive launch."""
     watching = args[:1] == ["--watch"]
     restoring = args == ["--restore"]
     at_login = args == ["--recover-pending"]
+    sign_in = "--sign-in" in args
     if watching:
         wait_for_host(int(args[1]))
+    if sign_in or at_login:
+        # Auto sign-in can leave Windows locked until the user arrives. Wait
+        # before taking the mutex or touching windows and display topology.
+        desktop_cursor(timeout=None)
 
     with ExitStack() as cleanup:
         mutex = win32event.CreateMutex(None, False, MUTEX)
         cleanup.callback(mutex.Close)
         stop = win32event.CreateEvent(None, True, False, STOP)
         cleanup.callback(stop.Close)
-        result = win32event.WaitForSingleObject(mutex, 0)
+        # At sign-in, RunOnce may already be restoring the interrupted session.
+        # Let it finish before the scheduled workspace launch takes ownership.
+        result = win32event.WaitForSingleObject(mutex, 60000 if sign_in else 0)
         if result == win32event.WAIT_TIMEOUT and restoring:
             win32event.SetEvent(stop)
             result = win32event.WaitForSingleObject(mutex, 30000)
         if result not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
-            if watching or at_login:
+            if watching or at_login or sign_in:
                 yield None
                 return
             raise RuntimeError("A VRM session is still running. Close it or use Restore physical desktop.")
         cleanup.callback(win32event.ReleaseMutex, mutex)
-        if watching and (not PATH.exists() or json.loads(PATH.read_text(encoding="utf-8"))["id"] != args[2]):
+        if watching and not any(path.exists() and json.loads(path.read_text(encoding="utf-8"))["id"] == args[2]
+                                for path in (PATH, physical_path())):
             yield None
             return
         win32event.ResetEvent(stop)
+        if startup and not (watching or restoring or at_login):
+            cleanup.enter_context(startup())
         try:
             restore(session)
+            resume_isolated = False
+            if not (watching or restoring or at_login) and physical_path().exists():
+                record = json.loads(physical_path().read_text(encoding="utf-8"))
+                current = session.displays()
+                if len(current) == 1:
+                    name, info = next(iter(current.items()))
+                    resume_isolated = bool(info["Flags"] & 1 and monitor_id(name) == record.get("output"))
+            if not resume_isolated:
+                restore_physical_displays(session)
         except Exception as error:
             # Windows removes RunOnce before invoking it. A disconnected monitor
             # or rejected display change must leave a path to recovery at next login.
-            if at_login and PATH.exists():
+            if at_login and (PATH.exists() or physical_path().exists()):
                 try:
                     login_recovery(True)
                 except OSError as registry_error:
                     error.add_note(f"Could not rearm login recovery: {registry_error}")
             raise
-        yield None if watching or restoring or at_login else stop
+        if watching or restoring or at_login:
+            yield None
+        else:
+            with isolate_physical_displays(session):
+                yield stop

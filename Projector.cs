@@ -9,6 +9,11 @@ internal sealed class Projector : Form
     private const int EscapeHotkey = 1;
     private const int PointerHotkey = 2;
     private const int NativePointerHotkey = 3;
+    internal const int RestartWorkspaceExitCode = 2;
+    private const int PowerBroadcast = 0x0218;
+    private const int PowerSuspend = 0x0004;
+    private const int PowerResumeSuspend = 0x0007;
+    private const int PowerResumeAutomatic = 0x0012;
     private const string SettingsKey = @"HKEY_CURRENT_USER\Software\VRM";
     private const string ShowFpsSetting = "ShowFps";
     internal const string PerformanceStatusProperty = "VRM.PerformanceStatus";
@@ -17,6 +22,8 @@ internal sealed class Projector : Form
     private enum CameraVisibility { Off, RevealOnReturn, ManualReveal }
     private enum CameraPresence { Unknown, Present, Away }
     private readonly CancellationTokenSource stop = new();
+    private readonly ProjectionPower power = new();
+    private readonly bool rebuildOnWake = Environment.GetEnvironmentVariable("VRM_REBUILD_ON_WAKE") == "1";
     private readonly Screen output;
     private readonly IReadOnlyList<PaneLayout> layouts;
     private readonly bool tracked;
@@ -48,6 +55,9 @@ internal sealed class Projector : Form
     private bool suppressCameraHide;
     private volatile string? cameraHideHint;
     private bool rendering;
+    private bool inputDisposed;
+    private bool frozenForShutdown;
+    private nint powerSubscription;
     private int displayGeneration;
     private volatile bool showFps = true;
     private bool hiddenForPointer;
@@ -57,7 +67,7 @@ internal sealed class Projector : Form
     private MouseButtons pressedButton;
     private (Rectangle Source, Point ReturnPoint)? nativePointer;
 
-    public bool Failed { get; private set; }
+    public int ExitCode { get; private set; }
 
     public Projector(Screen output, IReadOnlyList<PaneLayout> layouts, int seconds, bool split, bool tracked, ProjectedWindows? zones = null)
     {
@@ -141,6 +151,12 @@ internal sealed class Projector : Form
 
             SystemEvents.DisplaySettingsChanged += DisplayChanged;
             var window = Handle;
+            if (rebuildOnWake)
+            {
+                powerSubscription = RegisterSuspendResumeNotification(window, 0);
+                if (powerSubscription == 0)
+                    Console.Error.WriteLine("Windows declined explicit suspend/resume registration for the projector.");
+            }
             SetWindowProperty(window, FpsVisibleProperty, showFps ? 2 : 1);
             var size = ClientSize;
             var worker = new Thread(() => Render(window, size)) { IsBackground = true, Name = "VRM compositor" };
@@ -210,11 +226,12 @@ internal sealed class Projector : Form
         }
         showFps = visible;
         SetWindowProperty(Handle, FpsVisibleProperty, visible ? 2 : 1);
+        Volatile.Read(ref activeRenderer)?.Signal();
     }
 
     private void Render(nint window, Size size)
     {
-        float[]? latestPose = null;
+        ProjectionPose? latestPose = null;
         bool trackerEnded = false;
         if (tracked)
         {
@@ -223,13 +240,17 @@ internal sealed class Projector : Form
             {
                 using var input = Console.OpenStandardInput();
                 int values = layouts.Count * PaneScaler.PoseValuesPerPane;
+                bool scenePose = Environment.GetEnvironmentVariable("VRM_SCENE_POSE") == "1";
+                System.Numerics.Vector4 viewer = default;
                 try
                 {
                     while (!stop.IsCancellationRequested)
                     {
                         var pose = new float[values];
                         input.ReadExactly(MemoryMarshal.AsBytes(pose.AsSpan()));
-                        Volatile.Write(ref latestPose, pose);
+                        if (scenePose)
+                            input.ReadExactly(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref viewer, 1)));
+                        Volatile.Write(ref latestPose, new ProjectionPose(pose, viewer));
                         Volatile.Read(ref activeRenderer)?.Signal();
                     }
                 }
@@ -242,16 +263,17 @@ internal sealed class Projector : Form
             });
         }
 
-        string? error = ProjectionRecovery.Run(stop.Token, () => Volatile.Read(ref displayGeneration),
+        int.TryParse(Environment.GetEnvironmentVariable("VRM_WORKSPACE_HOST_PID"), out int hostPid);
+        var failure = ProjectionRecovery.Run(stop.Token, () => Volatile.Read(ref displayGeneration),
             (displayChanged, firstPresent) =>
             {
                 var current = Screen.AllScreens.ToDictionary(screen => screen.DeviceName, screen => screen.Bounds);
                 bool SameBounds(Screen screen) =>
                     current.TryGetValue(screen.DeviceName, out var bounds) && screen.Bounds == bounds;
                 if (!SameBounds(output) || layouts.Any(layout => !SameBounds(layout.Screen)))
-                    throw new DisplayUnavailableException("A projector or capture display moved, resized, or disappeared.");
+                    throw new DisplayUnavailableException("A projector or capture display moved, resized, or disappeared.",
+                        layoutChanged: true);
 
-                int.TryParse(Environment.GetEnvironmentVariable("VRM_WORKSPACE_HOST_PID"), out int hostPid);
                 using var renderer = new ProjectionRenderer(zones, () => Volatile.Read(ref performanceSettings), hostPid);
                 Volatile.Write(ref activeRenderer, renderer);
                 try
@@ -265,19 +287,25 @@ internal sealed class Projector : Form
                     Volatile.Write(ref activeRenderer, null);
                     RemoveWindowProperty(window, PerformanceStatusProperty);
                 }
-            });
+            }, power: power);
 
         BeginInvoke(() =>
         {
             rendering = false;
-            if (error is null || stop.IsCancellationRequested)
+            if (failure is null || stop.IsCancellationRequested)
                 Close();
             else
-                Fail(error);
+                Fail(failure.Message, failure.RestartWorkspace && tracked && hostPid != 0 ? RestartWorkspaceExitCode : 1);
         });
     }
 
-    private void DisplayChanged(object? sender, EventArgs e) => Interlocked.Increment(ref displayGeneration);
+    private void DisplayChanged(object? sender, EventArgs e) => InvalidateDisplay();
+
+    private void InvalidateDisplay()
+    {
+        Interlocked.Increment(ref displayGeneration);
+        Volatile.Read(ref activeRenderer)?.Signal();
+    }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -470,14 +498,45 @@ internal sealed class Projector : Form
     {
         bool keyEnabled = splitPointer?.SetKeyboardReveal(hiddenByCamera &&
             cameraVisibility == CameraVisibility.ManualReveal) == true;
-        cameraHideHint = !hiddenByCamera ? null
+        string? hint = !hiddenByCamera ? null
             : cameraVisibility == CameraVisibility.RevealOnReturn ? "Show your face to reveal the monitors."
             : keyEnabled ? "Press any key or click to reveal the monitors."
             : "Click to reveal the monitors.";
+        if (cameraHideHint != hint)
+        {
+            cameraHideHint = hint;
+            Volatile.Read(ref activeRenderer)?.Signal();
+        }
     }
 
     protected override void WndProc(ref Message message)
     {
+        const int endSession = 0x0016;
+        if (message.Msg == endSession)
+        {
+            if (message.WParam != 0)
+                workspacePlacement?.Freeze();
+            else if (frozenForShutdown)
+                workspacePlacement?.ResumeAfterCanceledShutdown();
+            frozenForShutdown = false;
+        }
+        if (message.Msg == PowerBroadcast)
+        {
+            switch ((int)message.WParam)
+            {
+                case PowerSuspend:
+                    power.Suspend();
+                    if (rebuildOnWake) workspacePlacement?.Freeze();
+                    InvalidateDisplay();
+                    break;
+                case PowerResumeAutomatic:
+                case PowerResumeSuspend when !power.Awake.WaitOne(0):
+                    if (rebuildOnWake) workspacePlacement?.Freeze();
+                    InvalidateDisplay();
+                    power.Resume();
+                    break;
+            }
+        }
         if (message.Msg is 0x8070 or 0x8074 && tracked && zones == null)
         {
             int fps = (int)message.WParam;
@@ -639,9 +698,9 @@ internal sealed class Projector : Form
         base.WndProc(ref message);
     }
 
-    private void Fail(string message)
+    private void Fail(string message, int exitCode = 1)
     {
-        Failed = true;
+        ExitCode = exitCode;
         Console.Error.WriteLine(message);
         Close();
     }
@@ -664,8 +723,15 @@ internal sealed class Projector : Form
     [DllImport("user32.dll")]
     private static extern bool AllowSetForegroundWindow(uint processId);
 
+    [DllImport("user32.dll")]
+    private static extern nint RegisterSuspendResumeNotification(nint recipient, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterSuspendResumeNotification(nint subscription);
+
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        if (powerSubscription != 0) UnregisterSuspendResumeNotification(powerSubscription);
         RemoveWindowProperty(Handle, EditingReplyProperty);
         RemoveWindowProperty(Handle, FpsVisibleProperty);
         RemoveWindowProperty(Handle, PerformanceStatusProperty);
@@ -685,11 +751,13 @@ internal sealed class Projector : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        workspacePlacement?.Dispose();
-        splitPointer?.Dispose();
-        projectedPointer?.Dispose();
-        LeaveNativePointer();
-        RestorePointer(reopen: false);
+        if (e.CloseReason == CloseReason.WindowsShutDown)
+        {
+            frozenForShutdown |= workspacePlacement?.Freeze() == true;
+            base.OnFormClosing(e);
+            return;
+        }
+        DisposeInput();
         if (rendering)
         {
             e.Cancel = true;
@@ -699,12 +767,27 @@ internal sealed class Projector : Form
         base.OnFormClosing(e);
     }
 
+    private void DisposeInput()
+    {
+        // Closing is requested again after the compositor acknowledges cancellation.
+        // In particular, disposing SplitPointer twice can restore the cursor twice.
+        if (inputDisposed) return;
+        inputDisposed = true;
+        splitPointer?.Dispose();
+        projectedPointer?.Dispose();
+        // Placement shutdown drains any in-flight disk write after releasing global input hooks.
+        workspacePlacement?.Dispose();
+        LeaveNativePointer();
+        RestorePointer(reopen: false);
+    }
+
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            projectedPointer?.Dispose();
+            DisposeInput();
             pointerTimer.Dispose();
+            power.Dispose();
             stop.Dispose();
         }
         base.Dispose(disposing);

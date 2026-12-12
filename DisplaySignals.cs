@@ -7,7 +7,7 @@ internal static class DisplaySignals
     private const uint ActivePathsOnly = 2;
     private const int InsufficientBuffer = 122;
     internal sealed record Signal(string? MonitorName, string Timing, double? RefreshHz,
-        bool AdvancedColorEnabled, float SdrWhiteScale);
+        bool AdvancedColorEnabled, float SdrWhiteScale, long TargetAdapter, uint TargetId, int ColorQueryResult);
 
     public static Dictionary<string, Signal> Read()
     {
@@ -57,7 +57,8 @@ internal static class DisplaySignals
                     Type = 9, Size = (uint)Marshal.SizeOf<AdvancedColorInfo>(),
                     Adapter = path.TargetAdapter, Id = path.TargetId
                 };
-                bool advancedColor = GetAdvancedColorInfo(ref color) == 0 && (color.Flags & 2) != 0;
+                int colorResult = GetAdvancedColorInfo(ref color);
+                bool advancedColor = colorResult == 0 && (color.Flags & 2) != 0;
                 var white = new SdrWhiteLevel
                 {
                     Type = 11, Size = (uint)Marshal.SizeOf<SdrWhiteLevel>(),
@@ -67,12 +68,46 @@ internal static class DisplaySignals
                 float whiteScale = advancedColor && GetSdrWhiteLevel(ref white) == 0 && white.Level > 0
                     ? white.Level / 1000f : 1f;
                 signals[name.DeviceName] = new(monitorName, $"{mode.ActiveWidth} × {mode.ActiveHeight}{refresh}", refreshHz,
-                    advancedColor, whiteScale);
+                    advancedColor, whiteScale, path.TargetAdapter, path.TargetId, colorResult);
             }
             return signals;
         }
         return signals;
     }
+
+    public static bool EnsureSdr(IEnumerable<string> deviceNames, Dictionary<string, Signal> signals)
+    {
+        bool changed = false;
+        foreach (string name in deviceNames.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!signals.TryGetValue(name, out var signal) || signal.ColorQueryResult != 0)
+                throw new DisplayUnavailableException($"Cannot check the color mode of {name}.");
+            if (!signal.AdvancedColorEnabled)
+                continue;
+            var request = new AdvancedColorState
+            {
+                Type = 10, Size = (uint)Marshal.SizeOf<AdvancedColorState>(),
+                Adapter = signal.TargetAdapter, Id = signal.TargetId, Enabled = 0
+            };
+            int result = SetAdvancedColorState(ref request);
+            if (result != 0)
+                throw new DisplayUnavailableException($"Windows could not set {name} to SDR (error {result}).");
+            Console.WriteLine($"Set virtual desktop {name} to SDR.");
+            changed = true;
+        }
+        return changed;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct AdvancedColorState
+    {
+        public uint Type, Size;
+        public long Adapter;
+        public uint Id, Enabled;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "DisplayConfigSetDeviceInfo")]
+    private static extern int SetAdvancedColorState(ref AdvancedColorState state);
 
     // Layouts from DISPLAYCONFIG_PATH_INFO and DISPLAYCONFIG_MODE_INFO in wingdi.h.
     [StructLayout(LayoutKind.Explicit, Size = 72)]

@@ -93,28 +93,34 @@ try {
             $threePaneChanged = $true
         }
     }
-    $squareModesChanged = $false
-    foreach ($size in @(1024, 1080, 1440)) {
-        if (!$resolutions.SelectSingleNode("resolution[width='$size' and height='$size' and refresh_rate='60']")) {
-            $square = $xml.CreateElement('resolution')
-            $square.InnerXml = "<width>$size</width><height>$size</height><refresh_rate>60</refresh_rate>"
-            $null = $resolutions.AppendChild($square)
-            $squareModesChanged = $true
+    $addedModes = @()
+    $workspaceModes = @(
+        @(1024, 1024), @(1080, 1080), @(1440, 1440),
+        @(2560, 1080), @(3440, 1440), @(3840, 1600), @(5120, 2160),
+        @(3840, 1080), @(5120, 1440), @(7680, 2160)
+    )
+    foreach ($mode in $workspaceModes) {
+        $width, $height = $mode
+        if (!$resolutions.SelectSingleNode("resolution[width='$width' and height='$height' and refresh_rate='60']")) {
+            $entry = $xml.CreateElement('resolution')
+            $entry.InnerXml = "<width>$width</width><height>$height</height><refresh_rate>60</refresh_rate>"
+            $null = $resolutions.AppendChild($entry)
+            $addedModes += "${width}x${height}"
         }
     }
-    $profileChanged = $isNewConfig -or $threePaneChanged -or $squareModesChanged
+    $profileChanged = $isNewConfig -or $threePaneChanged -or $addedModes.Count -gt 0
     if ($profileChanged) {
         if ($isNewConfig) {
             $null = New-Item -ItemType Directory -Force -Path $configRoot
         } else {
-            $backupName = if ($threePaneChanged) { 'vdd_settings.before-three-panes.xml' } else { 'vdd_settings.before-square-modes.xml' }
+            $backupName = if ($threePaneChanged) { 'vdd_settings.before-three-panes.xml' } else { 'vdd_settings.before-workspace-modes.xml' }
             $backup = Join-Path $configRoot $backupName
             if (!(Test-Path -LiteralPath $backup)) { Copy-Item -LiteralPath $config -Destination $backup }
         }
         $xml.Save($config)
         if ($isNewConfig) { "Created $config." | Add-Content -LiteralPath $log }
         if ($threePaneChanged) { 'Configured three virtual outputs and a native 448x800 side mode.' | Add-Content -LiteralPath $log }
-        if ($squareModesChanged) { 'Configured 1024x1024, 1080x1080 and 1440x1440 modes.' | Add-Content -LiteralPath $log }
+        if ($addedModes.Count) { "Configured 60 Hz modes: $($addedModes -join ', ')." | Add-Content -LiteralPath $log }
     }
 
     $existing = Get-PnpDevice -Class Display -PresentOnly | Where-Object {

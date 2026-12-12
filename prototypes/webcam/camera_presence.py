@@ -1,6 +1,7 @@
 """Debounce face detections from the workspace camera."""
 
 UNKNOWN, PRESENT, AWAY = range(3)
+AUTO_HIDE_DELAY_SECONDS = 10
 
 
 class CameraPresence:
@@ -21,7 +22,7 @@ class CameraPresence:
         candidate = PRESENT if face_seen else AWAY
         if candidate != self._candidate:
             self._candidate, self._since = candidate, now
-        if now - self._since >= (.5 if face_seen else 3):
+        if now - self._since >= (.5 if face_seen else AUTO_HIDE_DELAY_SECONDS):
             state = candidate
         self._reading = (state, now)
 

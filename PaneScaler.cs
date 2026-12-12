@@ -70,9 +70,9 @@ internal sealed class PaneScaler : IDisposable
             // One output pixel of coverage on the frame only; desktop texels stay sharp.
             float2 d = min(vertex.Frame, 1 - vertex.Frame) / max(fwidth(vertex.Frame), 1e-7);
             float alpha = saturate(min(d.x,d.y) + 0.5);
-            if (any(vertex.UV < 0) || any(vertex.UV > 1)) return float4(0,0,0,alpha);
-            float3 desktop = image.Sample(linearSampler, vertex.UV).rgb;
-            if (sdrWhiteScale > 0)
+            bool insideImage = all(vertex.UV >= 0) && all(vertex.UV <= 1);
+            float3 desktop = insideImage ? image.Sample(linearSampler, vertex.UV).rgb : 0;
+            if (sdrWhiteScale > 0 && insideImage)
             {
                 // Capture is linear scRGB. Map SDR white to display white and encode for the SDR swap chain.
                 desktop = max(0, desktop / sdrWhiteScale);
@@ -80,11 +80,19 @@ internal sealed class PaneScaler : IDisposable
                 desktop = lerp(1.055 * pow(desktop, 1.0 / 2.4) - .055,
                                12.92 * desktop, step(desktop, .0031308));
             }
-            // Keep the readout above the bottom taskbar area.
-            float2 badgeUV = (vertex.UV - float2(0.886, 0.909)) / float2(0.10, 0.026);
-            if (all(badgeUV >= 0) && all(badgeUV < 1))
+            // Lay out the readout in the captured image, above its taskbar.
+            // UV already includes the pane's perspective, curvature and letterboxing.
+            uint imageWidth, imageHeight;
+            image.GetDimensions(imageWidth, imageHeight);
+            uint badgeWidth, badgeHeight;
+            badge.GetDimensions(badgeWidth, badgeHeight);
+            float2 imageSize = float2(imageWidth, imageHeight);
+            // Use the native badge size when the desktop's short edge is 540 pixels.
+            float2 badgeSize = float2(badgeWidth, badgeHeight) * (min(imageWidth, imageHeight) / 540.0);
+            float2 fromBottomRight = (float2(.98, .94) - vertex.UV) * imageSize;
+            if (all(fromBottomRight >= 0) && all(fromBottomRight < badgeSize))
             {
-                // An unbound badge samples as transparent black.
+                float2 badgeUV = 1 - fromBottomRight / badgeSize;
                 float4 overlay = badge.Sample(linearSampler, badgeUV);
                 return float4(overlay.rgb + desktop * (1 - overlay.a), alpha);
             }
@@ -118,50 +126,56 @@ internal sealed class PaneScaler : IDisposable
     private readonly ID3D11Buffer corners;
     private readonly ID3D11InputLayout trackedLayout;
     private readonly ID3D11PixelShader trackedPixel;
-    private readonly ID3D11PixelShader? scRgbTrackedPixel;
+    private readonly Dictionary<float, ID3D11PixelShader> scRgbShaders = [];
     private readonly ID3D11PixelShader glassPixel;
     private readonly ID3D11PixelShader pixel;
     private readonly ID3D11PixelShader overlayPixel;
     private readonly ID3D11SamplerState sampler;
+    private readonly int poseValueCount;
 
-    public PaneScaler(ID3D11Device device, int paneCount, float? sdrWhiteScale = null)
+    public PaneScaler(ID3D11Device device, int paneCount, IEnumerable<float>? whiteScales = null)
     {
-        var vertexCode = Compiler.Compile(Shader, "VS", "PaneScaler", "vs_4_0");
-        var pixelCode = Compiler.Compile(Shader, "PS", "PaneScaler", "ps_4_0");
-        var overlayCode = Compiler.Compile(Shader, "OverlayPS", "PaneScaler", "ps_4_0");
-        var trackedCode = Compiler.Compile(Shader, "TrackedVS", "PaneScaler", "vs_4_0");
-        var trackedPixelCode = Compiler.Compile(Shader, "TrackedPS", "PaneScaler", "ps_4_0");
-        coverageBlend = device.CreateBlendState(BlendDescription.NonPremultiplied);
-        trackedPixel = device.CreatePixelShader(trackedPixelCode.Span);
-        if (sdrWhiteScale is float scale)
-        {
-            string source = FormattableString.Invariant($"#define SDR_WHITE_SCALE {scale:R}\n") + Shader;
-            scRgbTrackedPixel = device.CreatePixelShader(Compiler.Compile(source, "ScRgbTrackedPS", "PaneScaler", "ps_4_0").Span);
-        }
-        glassPixel = device.CreatePixelShader(Compiler.Compile(Shader, "GlassPS", "PaneScaler", "ps_4_0").Span);
-        trackedVertex = device.CreateVertexShader(trackedCode.Span);
-        corners = device.CreateBuffer(checked((uint)paneCount * MaxTrackedVertices * VertexStride), BindFlags.VertexBuffer);
-        trackedLayout = device.CreateInputLayout(
-            [new InputElementDescription("POSITION", 0, Vortice.DXGI.Format.R32G32B32A32_Float, 0, 0),
-             new InputElementDescription("TEXCOORD", 0, Vortice.DXGI.Format.R32_Float, 16, 0)],
-            trackedCode.Span);
-        vertex = device.CreateVertexShader(vertexCode.Span);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(paneCount);
+        poseValueCount = checked(paneCount * PoseValuesPerPane);
         try
         {
-            pixel = device.CreatePixelShader(pixelCode.Span);
-            try
+            var vertexCode = Compiler.Compile(Shader, "VS", "PaneScaler", "vs_4_0");
+            var pixelCode = Compiler.Compile(Shader, "PS", "PaneScaler", "ps_4_0");
+            var overlayCode = Compiler.Compile(Shader, "OverlayPS", "PaneScaler", "ps_4_0");
+            var trackedCode = Compiler.Compile(Shader, "TrackedVS", "PaneScaler", "vs_4_0");
+            var trackedPixelCode = Compiler.Compile(Shader, "TrackedPS", "PaneScaler", "ps_4_0");
+            coverageBlend = device.CreateBlendState(BlendDescription.NonPremultiplied);
+            trackedPixel = device.CreatePixelShader(trackedPixelCode.Span);
+            foreach (float scale in (whiteScales ?? []).Where(value => value > 0).Distinct())
             {
-                overlayPixel = device.CreatePixelShader(overlayCode.Span);
-                try { sampler = device.CreateSamplerState(SamplerDescription.LinearClamp); }
-                catch { overlayPixel.Dispose(); throw; }
+                string source = FormattableString.Invariant($"#define SDR_WHITE_SCALE {scale:R}\n") + Shader;
+                scRgbShaders[scale] = device.CreatePixelShader(Compiler.Compile(source, "ScRgbTrackedPS", "PaneScaler", "ps_4_0").Span);
             }
-            catch { pixel.Dispose(); throw; }
+            glassPixel = device.CreatePixelShader(Compiler.Compile(Shader, "GlassPS", "PaneScaler", "ps_4_0").Span);
+            trackedVertex = device.CreateVertexShader(trackedCode.Span);
+            corners = device.CreateBuffer(checked((uint)paneCount * MaxTrackedVertices * VertexStride), BindFlags.VertexBuffer);
+            trackedLayout = device.CreateInputLayout(
+                [new InputElementDescription("POSITION", 0, Vortice.DXGI.Format.R32G32B32A32_Float, 0, 0),
+                 new InputElementDescription("TEXCOORD", 0, Vortice.DXGI.Format.R32_Float, 16, 0)],
+                trackedCode.Span);
+            vertex = device.CreateVertexShader(vertexCode.Span);
+            pixel = device.CreatePixelShader(pixelCode.Span);
+            overlayPixel = device.CreatePixelShader(overlayCode.Span);
+            sampler = device.CreateSamplerState(SamplerDescription.LinearClamp);
         }
-        catch { vertex.Dispose(); throw; }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     public unsafe void UploadPose(ID3D11DeviceContext context, float[] pose)
     {
+        // UpdateSubresource reads the entire buffer even when the source array is shorter.
+        ArgumentNullException.ThrowIfNull(pose);
+        if (pose.Length != poseValueCount)
+            throw new ArgumentException($"Expected {poseValueCount} pose values, received {pose.Length}.", nameof(pose));
         fixed (float* points = pose)
             context.UpdateSubresource(corners, 0, null, (nint)points, 0, 0);
     }
@@ -186,13 +200,13 @@ internal sealed class PaneScaler : IDisposable
     }
 
     public void DrawTracked(ID3D11DeviceContext context, uint paneIndex, ID3D11ShaderResourceView image,
-        ID3D11ShaderResourceView? badge, bool curved, bool scRgb = false)
+        ID3D11ShaderResourceView? badge, bool curved, float sdrWhiteScale = 0)
     {
-        if (scRgb) context.PSSetShader(scRgbTrackedPixel!);
+        if (sdrWhiteScale > 0) context.PSSetShader(scRgbShaders[sdrWhiteScale]);
         context.PSSetShaderResource(0, image);
         context.PSSetShaderResource(1, badge!);
         context.Draw(curved ? MaxTrackedVertices : 4u, paneIndex * MaxTrackedVertices);
-        if (scRgb) context.PSSetShader(trackedPixel);
+        if (sdrWhiteScale > 0) context.PSSetShader(trackedPixel);
     }
 
     public static void EndTracked(ID3D11DeviceContext context)
@@ -231,16 +245,16 @@ internal sealed class PaneScaler : IDisposable
 
     public void Dispose()
     {
-        coverageBlend.Dispose();
-        glassPixel.Dispose();
-        scRgbTrackedPixel?.Dispose();
-        trackedPixel.Dispose();
-        corners.Dispose();
-        trackedLayout.Dispose();
-        trackedVertex.Dispose();
-        sampler.Dispose();
-        overlayPixel.Dispose();
-        pixel.Dispose();
-        vertex.Dispose();
+        coverageBlend?.Dispose();
+        glassPixel?.Dispose();
+        foreach (var shader in scRgbShaders.Values) shader.Dispose();
+        trackedPixel?.Dispose();
+        corners?.Dispose();
+        trackedLayout?.Dispose();
+        trackedVertex?.Dispose();
+        sampler?.Dispose();
+        overlayPixel?.Dispose();
+        pixel?.Dispose();
+        vertex?.Dispose();
     }
 }
