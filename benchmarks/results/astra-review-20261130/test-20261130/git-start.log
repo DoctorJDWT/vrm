@@ -1,0 +1,104 @@
+ M .github/workflows/windows-release.yml
+ M CaptureInterop.cs
+ M CenterFramePacing.cs
+ M DESIGN_REVIEW.md
+ M MotionProbe.cs
+ M PERFORMANCE-REVIEW.md
+ M PaneCapture.cs
+ M PaneScaler.cs
+ M ProjectedWindows.cs
+ M ProjectionRenderer.cs
+ M Projector.cs
+ M README.md
+ M Setup-VrmPersistentAdapters.ps1
+ M TimingHistogram.cs
+ M Vrm.csproj
+ M WallpaperWindow.cs
+ M WindowGestures.cs
+ M WorkspacePlacement.cs
+ M benchmarks/README.md
+ M benchmarks/desktop/OutputObserver.cs
+ M benchmarks/desktop/Program.cs
+ M benchmarks/desktop/center_selection.py
+ M benchmarks/desktop/compare_fps.py
+ M benchmarks/desktop/paired_fps.py
+ M benchmarks/desktop/test_compare_fps.py
+ M benchmarks/desktop/test_paired_fps.py
+ M benchmarks/desktop/test_verify.py
+ M benchmarks/desktop/verify.py
+ M benchmarks/pacing/PacingChecks.csproj
+ M benchmarks/pacing/Program.cs
+ M prototypes/adapter/PersistentAdapters.c
+ M prototypes/webcam/desktop_session.py
+ M prototypes/webcam/glass_panel.py
+ M prototypes/webcam/hand_gestures.py
+ M prototypes/webcam/layout_preview.py
+ M prototypes/webcam/monitor_settings.py
+ M prototypes/webcam/persistent_setup.py
+ M prototypes/webcam/preview.py
+ M prototypes/webcam/recovery.py
+ M prototypes/webcam/test_camera_presence.py
+ M prototypes/webcam/test_layout_editor.py
+ M prototypes/webcam/test_release_recovery.py
+ M prototypes/webcam/test_session_recovery.py
+ M prototypes/webcam/workspace.py
+ M release/ACCEPTANCE.md
+ M release/Measure.cmd
+ M release/README.md
+ M release/build.py
+?? ProjectionRecovery.cs
+?? benchmarks/camera/
+?? benchmarks/capture/
+?? benchmarks/gestures/
+?? benchmarks/results/
+?? prototypes/adapter/Test-PersistentAdapters.ps1
+?? prototypes/adapter/test_persistent_adapters.c
+?? prototypes/webcam/camera_capture.py
+?? prototypes/webcam/settings_pages.py
+?? prototypes/webcam/test_camera_capture.py
+?? prototypes/webcam/test_hand_worker.py
+?? prototypes/webcam/test_persistent_setup.py
+?? prototypes/webcam/test_qualification.py
+?? prototypes/webcam/workspace_styles.py
+?? release/Test-InstalledRelease.ps1
+?? release/check_pose_stream.py
+?? release/qualify_watchdog.py
+?? release/test_qualify_watchdog.py
+?? release/verify_install.py
+?? screenshots/settings-redesign/hybrid-app-picker.png
+?? screenshots/settings-redesign/hybrid-appearance.png
+?? screenshots/settings-redesign/hybrid-displays-performance.png
+?? screenshots/settings-redesign/hybrid-general.png
+?? screenshots/settings-redesign/hybrid-inspector-angle-tracking.png
+?? screenshots/settings-redesign/hybrid-inspector-display.png
+?? screenshots/settings-redesign/hybrid-inspector-placement.png
+?? screenshots/settings-redesign/hybrid-inspector-source.png
+?? screenshots/settings-redesign/hybrid-tracking-input.png
+?? screenshots/settings-redesign/hybrid-workspace.png
+?? screenshots/settings-redesign/monitor-appearance.png
+?? screenshots/settings-redesign/monitor-displays-performance.png
+?? screenshots/settings-redesign/monitor-general.png
+?? screenshots/settings-redesign/monitor-inspector-angle-tracking.png
+?? screenshots/settings-redesign/monitor-inspector-display.png
+?? screenshots/settings-redesign/monitor-inspector-placement.png
+?? screenshots/settings-redesign/monitor-performance-center.png
+?? screenshots/settings-redesign/monitor-performance-left.png
+?? screenshots/settings-redesign/monitor-tracking-input.png
+?? screenshots/settings-redesign/monitor-workspace.png
+?? screenshots/settings-redesign/placement-monitor-actions.png
+?? screenshots/settings-redesign/switches-general.png
+?? screenshots/settings-redesign/switches-labeled.png
+?? screenshots/settings-redesign/switches-layout.png
+?? screenshots/settings-redesign/switches-performance.png
+?? screenshots/settings-redesign/switches-tracking.png
+?? screenshots/settings-redesign/tray-restart.png
+?? screenshots/settings-redesign/tray.png
+?? screenshots/settings-redesign/window-app-picker.png
+?? screenshots/settings-redesign/window-appearance.png
+?? screenshots/settings-redesign/window-displays-performance.png
+?? screenshots/settings-redesign/window-general.png
+?? screenshots/settings-redesign/window-inspector-angle-tracking.png
+?? screenshots/settings-redesign/window-inspector-placement.png
+?? screenshots/settings-redesign/window-inspector-source.png
+?? screenshots/settings-redesign/window-tracking-input.png
+?? screenshots/settings-redesign/window-workspace.png
