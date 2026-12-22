@@ -1,0 +1,248 @@
+[
+  {
+    "name": "git-start",
+    "command": [
+      "git",
+      "status",
+      "--short"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:25.251280+00:00",
+    "wall_seconds": 0.04415869998047128,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "head",
+    "command": [
+      "git",
+      "rev-parse",
+      "HEAD"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:25.296379+00:00",
+    "wall_seconds": 0.038431999972090125,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "dotnet-info",
+    "command": [
+      "dotnet",
+      "--info"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:25.335341+00:00",
+    "wall_seconds": 0.3422827000031248,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "hardware",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-CimInstance Win32_OperatingSystem | Select Caption,Version,BuildNumber,TotalVisibleMemorySize | Format-List; Get-CimInstance Win32_Processor | Select Name,NumberOfCores,NumberOfLogicalProcessors | Format-List; Get-CimInstance Win32_VideoController | Select Name,DriverVersion,CurrentHorizontalResolution,CurrentVerticalResolution,CurrentRefreshRate | Format-List; Get-Command dotnet,cargo,rustc,zig,python,nvidia-smi -ErrorAction SilentlyContinue | Select Name,Source | Format-Table -AutoSize"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:25.678278+00:00",
+    "wall_seconds": 2.2176822000183165,
+    "timeout_seconds": 60,
+    "exit_code": 1
+  },
+  {
+    "name": "contention-start",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:27.920489+00:00",
+    "wall_seconds": 0.5966415000148118,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-build",
+    "command": [
+      "dotnet",
+      "build",
+      "benchmarks/csharp/GpuProbe.csproj",
+      "-c",
+      "Release",
+      "--artifacts-path",
+      "D:\\Projects\\General\\VRM\\benchmarks\\results\\astra-review-20261130\\test-20261130\\artifacts"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:28.517647+00:00",
+    "wall_seconds": 2.1871661999612115,
+    "timeout_seconds": 180,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-1-before",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:30.727149+00:00",
+    "wall_seconds": 0.5334135000011884,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-1",
+    "command": [
+      "dotnet",
+      "D:\\Projects\\General\\VRM\\benchmarks\\results\\astra-review-20261130\\test-20261130\\artifacts\\bin\\GpuProbe\\release\\GpuProbe.dll",
+      "RTX 5090"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:31.261981+00:00",
+    "wall_seconds": 1.2215295999776572,
+    "timeout_seconds": 45,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-1-after",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:32.484364+00:00",
+    "wall_seconds": 0.5847862000227906,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-2-before",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:33.070142+00:00",
+    "wall_seconds": 0.6408307999954559,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-2",
+    "command": [
+      "dotnet",
+      "D:\\Projects\\General\\VRM\\benchmarks\\results\\astra-review-20261130\\test-20261130\\artifacts\\bin\\GpuProbe\\release\\GpuProbe.dll",
+      "RTX 5090"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:33.711298+00:00",
+    "wall_seconds": 0.636656699993182,
+    "timeout_seconds": 45,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-2-after",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:34.349194+00:00",
+    "wall_seconds": 0.6080497999791987,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-3-before",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:34.958372+00:00",
+    "wall_seconds": 0.5663707000203431,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-3",
+    "command": [
+      "dotnet",
+      "D:\\Projects\\General\\VRM\\benchmarks\\results\\astra-review-20261130\\test-20261130\\artifacts\\bin\\GpuProbe\\release\\GpuProbe.dll",
+      "RTX 5090"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:35.525112+00:00",
+    "wall_seconds": 0.672914499999024,
+    "timeout_seconds": 45,
+    "exit_code": 0
+  },
+  {
+    "name": "gpu-3-after",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:36.198716+00:00",
+    "wall_seconds": 0.5302819000207819,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "roll-replay",
+    "command": [
+      "D:\\Projects\\General\\VRM\\bin\\webcam\\venv\\Scripts\\python.exe",
+      "-B",
+      "D:\\Projects\\General\\VRM\\benchmarks\\results\\astra-review-20261130\\test-20261130\\roll_replay.py"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:09:36.729846+00:00",
+    "wall_seconds": 92.34732780000195,
+    "timeout_seconds": 180,
+    "exit_code": 0
+  },
+  {
+    "name": "contention-end",
+    "command": [
+      "powershell",
+      "-NoProfile",
+      "-Command",
+      "Get-Date -Format o; Get-Process | Sort-Object CPU -Descending | Select-Object -First 25 Id,ProcessName,CPU,WorkingSet64 | Format-Table -AutoSize; nvidia-smi --query-gpu=name,driver_version,pstate,temperature.gpu,utilization.gpu,utilization.memory,memory.used --format=csv"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:11:09.077806+00:00",
+    "wall_seconds": 0.4968625000328757,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  },
+  {
+    "name": "git-end",
+    "command": [
+      "git",
+      "status",
+      "--short"
+    ],
+    "cwd": "D:\\Projects\\General\\VRM",
+    "start_utc": "2026-11-30T21:11:09.580095+00:00",
+    "wall_seconds": 0.04905439994763583,
+    "timeout_seconds": 60,
+    "exit_code": 0
+  }
+]

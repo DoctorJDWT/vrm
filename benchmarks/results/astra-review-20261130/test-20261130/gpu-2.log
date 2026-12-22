@@ -1,0 +1,2 @@
+8K CPU submission: p50 0.0005 ms, p95 0.0079 ms, p99 0.0229 ms (384 samples).
+8K GPU timestamps: p50 0.1366 ms, p95 0.1593 ms, p99 0.1659 ms (384 samples).

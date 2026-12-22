@@ -1,0 +1,33 @@
+2026-11-30T16:11:09.3476081-05:00
+
+    Id ProcessName                      CPU WorkingSet64
+    -- -----------                      --- ------------
+ 35276 Unity                  309540.984375   4114501632
+ 20424 iCUE                    24307.984375    163364864
+ 22324 Discord                 22755.640625    857366528
+106736 Discord                 17560.359375    447803392
+ 34388 T3 Code (Beta)             8550.6875    730755072
+ 20196 OneDrive                 7850.234375    131608576
+ 11396 explorer                      7113.5    610881536
+ 19316 Unity Hub                 6667.78125    133545984
+  2432 QmlRenderer                  6544.25    117223424
+ 14572 t3                         5403.5625    535158784
+  8228 OneDrive.Sync.Service       3424.125     66740224
+ 18968 python                     2986.0625     71118848
+ 42584 chrome-headless-shell    2939.671875      6656000
+ 28136 ChatGPT                       2421.5    785211392
+ 11340 iCloudHome               1833.578125     66772992
+ 34016 Tobii.EyeX.Interaction   1744.765625    205680640
+ 34588 cli-proxy-api              1459.0625     71254016
+ 80448 RiotClientServices       1425.703125    166567936
+ 36356 T3 Code (Beta)           1204.453125    258334720
+ 20616 T3 Code (Beta)           1193.265625    185577472
+  7020 Tobii.EyeX.Engine        1091.984375     88039424
+ 12748 nvsphelper64               878.28125      7716864
+  4292 nvcontainer               825.609375    115458048
+ 32876 T3 Code (Beta)             758.34375    201658368
+ 10100 Discord                   752.578125    136638464
+
+
+name, driver_version, pstate, temperature.gpu, utilization.gpu [%], utilization.memory [%], memory.used [MiB]
+NVIDIA GeForce RTX 5090, 616.64, P0, 56, 27 %, 3 %, 8516 MiB

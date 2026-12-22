@@ -9,6 +9,7 @@ internal sealed class Projector : Form
     private const int EscapeHotkey = 1;
     private const int PointerHotkey = 2;
     private const int NativePointerHotkey = 3;
+    private const int SettingsHotkey = 4;
     internal const int RestartWorkspaceExitCode = 2;
     private const int PowerBroadcast = 0x0218;
     private const int PowerSuspend = 0x0004;
@@ -49,6 +50,8 @@ internal sealed class Projector : Form
     private bool escapeRegistered;
     private bool pointerRegistered;
     private bool nativePointerRegistered;
+    private bool settingsRegistered;
+    private uint settingsHostPid;
     private CameraVisibility cameraVisibility;
     private CameraPresence cameraPresence;
     private bool hiddenByCamera;
@@ -169,20 +172,19 @@ internal sealed class Projector : Form
                 workspacePlacement?.Start();
                 if (tracked && Environment.GetEnvironmentVariable("VRM_SETTINGS_EVENT") is string eventName)
                 {
-                    uint.TryParse(Environment.GetEnvironmentVariable("VRM_WORKSPACE_HOST_PID"), out uint hostPid);
+                    uint.TryParse(Environment.GetEnvironmentVariable("VRM_WORKSPACE_HOST_PID"), out settingsHostPid);
                     settingsRequest = EventWaitHandle.OpenExisting(eventName);
+                    if (output.Primary && zones == null && !mirrorsOutput)
+                    {
+                        settingsRegistered = DesktopInput.RegisterHotKey(Handle, SettingsHotkey, controlAltNoRepeat, (uint)Keys.F8);
+                        if (!settingsRegistered)
+                            throw new InvalidOperationException("Ctrl+Alt+F8 is already in use. Cannot provide access to Settings with the physical display primary.");
+                    }
                     if (Environment.GetEnvironmentVariable("VRM_RESTART_EVENT") is string restartEventName)
                         restartRequest = EventWaitHandle.OpenExisting(restartEventName);
                     if (Environment.GetEnvironmentVariable("VRM_RECENTER_EVENT") is string recenterEventName)
                         recenterRequest = EventWaitHandle.OpenExisting(recenterEventName);
-                    tray = new WorkspaceTray(() =>
-                    {
-                        RevealMonitors();
-                        // The tray receives the click, but the settings window lives in the host process.
-                        if (hostPid != 0)
-                            AllowSetForegroundWindow(hostPid);
-                        settingsRequest.Set();
-                    }, recenter: recenterRequest is { } request ? () => request.Set() : null, toggle: () =>
+                    tray = new WorkspaceTray(OpenSettings, recenter: recenterRequest is { } request ? () => request.Set() : null, toggle: () =>
                     {
                         if (PanesHidden) RevealMonitors();
                         else HideMonitors();
@@ -242,15 +244,18 @@ internal sealed class Projector : Form
                 int values = layouts.Count * PaneScaler.PoseValuesPerPane;
                 bool scenePose = Environment.GetEnvironmentVariable("VRM_SCENE_POSE") == "1";
                 System.Numerics.Vector4 viewer = default;
+                var pose = new float[values];
                 try
                 {
                     while (!stop.IsCancellationRequested)
                     {
-                        var pose = new float[values];
                         input.ReadExactly(MemoryMarshal.AsBytes(pose.AsSpan()));
                         if (scenePose)
                             input.ReadExactly(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref viewer, 1)));
-                        Volatile.Write(ref latestPose, new ProjectionPose(pose, viewer));
+                        var previous = Volatile.Read(ref latestPose);
+                        var next = ProjectionPose.Select(previous, ref pose, viewer);
+                        if (ReferenceEquals(previous, next)) continue;
+                        Volatile.Write(ref latestPose, next);
                         Volatile.Read(ref activeRenderer)?.Signal();
                     }
                 }
@@ -268,11 +273,13 @@ internal sealed class Projector : Form
             (displayChanged, firstPresent) =>
             {
                 var current = Screen.AllScreens.ToDictionary(screen => screen.DeviceName, screen => screen.Bounds);
-                bool SameBounds(Screen screen) =>
-                    current.TryGetValue(screen.DeviceName, out var bounds) && screen.Bounds == bounds;
-                if (!SameBounds(output) || layouts.Any(layout => !SameBounds(layout.Screen)))
-                    throw new DisplayUnavailableException("A projector or capture display moved, resized, or disappeared.",
-                        layoutChanged: true);
+                foreach (var screen in layouts.Select(layout => layout.Screen).Prepend(output))
+                {
+                    bool present = current.TryGetValue(screen.DeviceName, out var bounds);
+                    if (present && screen.Bounds == bounds) continue;
+                    throw new DisplayUnavailableException($"{screen.DeviceName} changed from {screen.Bounds} to " +
+                        (present ? bounds.ToString() : "disconnected"), layoutChanged: true);
+                }
 
                 using var renderer = new ProjectionRenderer(zones, () => Volatile.Read(ref performanceSettings), hostPid);
                 Volatile.Write(ref activeRenderer, renderer);
@@ -460,6 +467,14 @@ internal sealed class Projector : Form
         splitPointer?.Hide();
         hiddenByCamera = false;
         UpdateRevealInput();
+    }
+
+    private void OpenSettings()
+    {
+        RevealMonitors();
+        if (settingsHostPid != 0)
+            AllowSetForegroundWindow(settingsHostPid);
+        settingsRequest?.Set();
     }
 
     private void RevealMonitors()
@@ -675,6 +690,8 @@ internal sealed class Projector : Form
         {
             if (message.WParam == EscapeHotkey)
                 Close();
+            if (message.WParam == SettingsHotkey && settingsRegistered)
+                OpenSettings();
             if (message.WParam == PointerHotkey)
             {
                 if (nativePointer.HasValue)
@@ -746,6 +763,8 @@ internal sealed class Projector : Form
             DesktopInput.UnregisterHotKey(Handle, PointerHotkey);
         if (nativePointerRegistered)
             DesktopInput.UnregisterHotKey(Handle, NativePointerHotkey);
+        if (settingsRegistered)
+            DesktopInput.UnregisterHotKey(Handle, SettingsHotkey);
         base.OnFormClosed(e);
     }
 

@@ -148,26 +148,48 @@ class WindowZoneTests(unittest.TestCase):
             self.assertEqual(json.loads(ms.PATH.with_name("workspace-mode.json").read_text()), "window")
 
     def test_restart_relaunches_current_mode_and_keeps_zone_assignments(self):
-        workspace = Mock()
+        workspace = Mock(returning={42: ("Right", 123)})
         for mode in ("monitor", "window", "hybrid"):
             with self.subTest(mode=mode), \
-                 patch.object(session.sys, "argv", ["host", f"--{mode}-mode"]), \
-                 patch.object(session.recovery, "restore"), patch.object(session.recovery, "isolate_physical_displays"), \
+                 patch.object(session.sys, "argv", ["desktop_session.py", f"--{mode}-mode", "--camera", "2"]), \
+                 patch.object(session.recovery, "session_guard") as guard, \
+                 patch.object(session.subprocess, "Popen") as spawn, \
+                 patch.dict(session.os.environ, {}), patch("windows_startup.migrate_legacy"), \
                  patch.object(session, "session") as monitor, patch.object(wz, "run") as window, \
-                 patch.object(session.win32event, "CreateMutex", return_value=Mock()), \
-                 patch.object(session.win32event, "CreateEvent", return_value=Mock()), \
-                 patch.object(session.win32event, "WaitForSingleObject",
-                              side_effect=[0, session.win32event.WAIT_TIMEOUT]), \
-                 patch.object(session.win32event, "ReleaseMutex"), patch.object(session.win32event, "ResetEvent"):
+                 patch.object(session.win32event, "WaitForSingleObject", return_value=session.win32event.WAIT_TIMEOUT):
+                spawn.side_effect = lambda *args, **kwargs: guard.return_value.__exit__.assert_called_once()
                 run = window if mode == "window" else monitor
                 run.side_effect = ["restart" if mode == "monitor" else
                                    wz.WindowModeChange("restart", workspace, "Left"), None]
                 session.launch()
+                run.assert_called_once()
+                spawn.assert_called_once()
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[3:], ["--camera", "2"])
+                session.sys.argv = command[2:]
+                session.os.environ.update(spawn.call_args.kwargs["env"])
+                session.launch()
+                self.assertNotIn("VRM_RESTART_STATE", session.os.environ)
                 self.assertEqual(run.call_count, 2)
                 if mode != "monitor":
-                    self.assertIs(run.call_args.kwargs["workspace"], workspace)
+                    self.assertEqual(run.call_args.kwargs["workspace"].returning, workspace.returning)
                 if mode == "hybrid":
                     self.assertEqual(run.call_args.kwargs["home"], "Left")
+
+    def test_installed_restart_uses_packaged_entry_without_startup_flags(self):
+        with patch.object(session.sys, "argv", ["workspace.py", "--persistent-adapters"]), \
+             patch.object(session.subprocess, "Popen") as spawn:
+            session.restart_host("monitor", ["--persistent-adapters"], None)
+            self.assertEqual(spawn.call_args.args[0], [session.sys.executable, "-E", "-s", "-B",
+                                                       str(Path("workspace.py").resolve())])
+
+    def test_shutdown_cancels_manual_restart(self):
+        with patch.object(session.sys, "argv", ["host", "--monitor-mode"]), \
+             patch.object(session.recovery, "session_guard"), patch.object(session, "session", return_value="restart"), \
+             patch.object(session.win32event, "WaitForSingleObject", return_value=0), \
+             patch("windows_startup.migrate_legacy"), patch.object(session, "restart_host") as restart:
+            session.launch()
+            restart.assert_not_called()
 
     def test_display_recovery_retries_are_bounded_and_keep_hybrid_placements(self):
         workspace, preflight = Mock(), Mock()

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using Vortice.Direct3D;
@@ -9,7 +10,17 @@ using Windows.Graphics.Capture;
 
 namespace Vrm;
 
-internal sealed record ProjectionPose(float[] Panes, System.Numerics.Vector4 Viewer);
+internal sealed record ProjectionPose(float[] Panes, System.Numerics.Vector4 Viewer)
+{
+    internal static ProjectionPose Select(ProjectionPose? previous, ref float[] buffer, System.Numerics.Vector4 viewer)
+    {
+        if (previous != null && buffer.AsSpan().SequenceEqual(previous.Panes))
+            return previous.Viewer == viewer ? previous : new(previous.Panes, viewer);
+        var next = new ProjectionPose(buffer, viewer);
+        buffer = new float[buffer.Length];
+        return next;
+    }
+}
 
 internal sealed class DisplayUnavailableException : Exception
 {
@@ -25,6 +36,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
 {
     private readonly AutoResetEvent changed = new(false);
     private readonly List<PaneCapture> panes = [];
+    private readonly GpuFailureTrace trace = new();
     private readonly TimingHistogram centerSubmitDelay = new();
     private readonly TimingHistogram presentIntervals = new();
     private readonly TimingHistogram submitTimes = new();
@@ -51,6 +63,9 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             throw new InvalidOperationException("Windows Graphics Capture is unavailable.");
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory2>();
         using var adapter = FindOutputAdapter(factory, display);
+        var adapterInfo = adapter.Description1;
+        trace.Adapter = adapterInfo.Description;
+        trace.AdapterLuid = adapterInfo.Luid;
         var (device, context) = (createDevice ?? CreateDevice)(adapter);
         using var ownedDevice = device;
         using var ownedContext = context;
@@ -59,9 +74,16 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             RenderFrames(window, size, display, layouts, seconds, stop, tracked, pointer, fpsVisible, cameraHideHint,
                 readPose, trackerEnded, displayChanged, firstPresent, factory, device, context, adapter);
         }
-        catch (Exception error) when (error is not DisplayUnavailableException)
+        catch (Exception error)
         {
-            CheckDevice(device, error);
+            var reason = device.DeviceRemovedReason;
+            if (reason.Failure)
+            {
+                trace.SampleCounters(presents, centerPresents, panes);
+                trace.Save(reason.Code, error, size, display, layouts.Count, zones != null, panes);
+                if (error is not DisplayUnavailableException)
+                    throw new DisplayUnavailableException(reason.Code, error);
+            }
             throw;
         }
         finally
@@ -117,6 +139,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         using var swapChain = factory.CreateSwapChainForHwnd(device, window, description);
         using var queue = swapChain.QueryInterface<IDXGISwapChain2>();
         queue.MaximumFrameLatency = frameLatency;
+        trace.QueueLimit = frameLatency;
         Console.WriteLine($"Presentation queue depth: {frameLatency}.");
         using var ready = new DxgiWaitHandle(queue.FrameLatencyWaitableObject);
         factory.MakeWindowAssociation(window, WindowAssociationFlags.IgnoreAltEnter).CheckError();
@@ -156,6 +179,17 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         using var workspaceReady = tracked && Environment.GetEnvironmentVariable("VRM_WORKSPACE_READY_EVENT") is string readyEvent
             ? EventWaitHandle.OpenExisting(readyEvent) : null;
         bool workspaceReadySignaled = false;
+        using var progressMap = tracked && Environment.GetEnvironmentVariable("VRM_PROGRESS_MAP") is { Length: > 0 } mapName
+            ? MemoryMappedFile.OpenExisting(mapName) : null;
+        using var heartbeat = progressMap?.CreateViewAccessor(0, 24);
+        void ReportProgress(int frames, bool idle)
+        {
+            if (heartbeat == null) return;
+            heartbeat.Write(8, frames);
+            heartbeat.Write(12, trace.SlotTimeouts);
+            heartbeat.Write(16, idle ? 1 : 0);
+            heartbeat.Write(0, Stopwatch.GetTimestamp());
+        }
         WaitHandle[] captureSignals = [stop.WaitHandle, changed];
         WaitHandle[] presentSignals = [stop.WaitHandle, ready];
         var elapsed = new Stopwatch();
@@ -180,7 +214,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
         for (int index = 0; index < (zones == null ? layouts.Count : 1); index++)
             if (whiteScales[index] > 0)
                 Console.WriteLine($"Converting {layouts[index].Screen.DeviceName} from scRGB to SDR at {whiteScales[index] * 80:0} nits reference white.");
-        Console.WriteLine($"Projecting {size.Width} × {size.Height} on {display} via {adapter.Description1.Description} (LUID {adapter.Description1.Luid}).");
+        Console.WriteLine($"Projecting {size.Width} × {size.Height} on {display} via {trace.Adapter} (LUID {trace.AdapterLuid}).");
         using var gpuTimes = Environment.GetEnvironmentVariable("VRM_PROFILE_GPU") == "1" ? new GpuPassTimer(device) : null;
         try
         {
@@ -271,6 +305,8 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
             bool started = zones != null && mirrorsOutput;
             while (!stop.IsCancellationRequested)
             {
+                trace.Stage = "display-check";
+                heartbeat?.Write(20, 0);
                 TimeSpan nowElapsed = elapsed.Elapsed;
                 if (pacing != null)
                 {
@@ -340,6 +376,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     throw new DisplayUnavailableException("Windows reported a display settings change.");
                 if (nowElapsed >= nextDisplayCheck)
                 {
+                    trace.SampleCounters(presents, centerPresents, panes);
                     // The DXGI factory can go stale on an HDR change even when display bounds stay the same.
                     if (!factory.IsCurrent)
                         throw new DisplayUnavailableException("The DXGI display configuration changed.");
@@ -387,8 +424,15 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                     continue;
                 if (!slotAvailable)
                 {
+                    trace.Stage = "wait-for-slot";
+                    heartbeat?.Write(20, 1);
                     long waitStart = slotWait == null && waitTrace == null ? 0 : Stopwatch.GetTimestamp();
                     int wake = WaitHandle.WaitAny(presentSignals, 100);
+                    if (wake == WaitHandle.WaitTimeout)
+                    {
+                        trace.SlotTimeouts++;
+                        heartbeat?.Write(12, trace.SlotTimeouts);
+                    }
                     slotAvailable = wake == 1;
                     if (waitTrace is { Count: < 65536 })
                         waitTrace.Add((true, waitStart, Stopwatch.GetTimestamp(), wake, panes[0].HasPendingFrame));
@@ -398,6 +442,8 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 }
 
                 pending = false;
+                trace.Stage = "capture";
+                heartbeat?.Write(20, 2);
                 long captureStart = captureWork == null ? 0 : Stopwatch.GetTimestamp();
                 bool updated = desktopDrag?.Update(context, true, drag is { Desktop: true } ? drag.Window : 0) == true;
                 if (!hidden || !started)
@@ -412,8 +458,10 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                             long period = panePeriods[i];
                             paneDue[i] += period * ((captureTick - paneDue[i]) / period + 1);
                         }
+                        trace.Source = i;
                         updated |= pane.Update(context);
                     }
+                    trace.Source = -1;
                     pending = panes.Count != 0 && panes[0].HasRetainedFrame && (panePeriods == null || panePeriods[0] == 0);
                     for (int i = 0; i < windows.Count; i++)
                         updated |= windows[i].Update(context, true, zones!.MainZone == i ? 0 : zones.Source(i));
@@ -462,6 +510,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                         refreshCounters |= counter.Refresh(context, sampleTime - counterTime, showFps && !hidden);
                     counterTime = sampleTime;
                 }
+                trace.Stage = "background";
                 bool backgroundChanged = background?.Update() == true;
                 backgroundChanged |= liveBackground?.Update(context, sampleDue) == true;
                 bool sceneActive = viewer.W > 0;
@@ -479,7 +528,10 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 bool overlayChanged = dragChanged || gestureChanged || fpsChanged || (showFps && refreshCounters);
                 if (zones?.NeedsBackdrop != true && progress == drawnProgress && hidden == drawnHidden && cameraHint == drawnCameraHint && !pending && !backgroundChanged && presents != 0 &&
                     (hidden || (!overlayChanged && !updated && pose == drawnPose)))
+                {
+                    if (sampleDue) ReportProgress(presents, true);
                     continue;
+                }
 
                 gpuTimes?.Begin(context, sampleTime);
                 if (!sceneActive && tideVault != null)
@@ -500,6 +552,8 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 else
                     context.ClearRenderTargetView(target, new Color4(0f, 0f, 0f, 1f));
                 gpuTimes?.BackgroundFinished(context);
+                trace.Stage = "compose";
+                heartbeat?.Write(20, 3);
                 if (progress < 1 && pose != null && (pose != drawnPose || progress != drawnProgress ||
                     gestureScales != drawnGestureScales))
                 {
@@ -567,10 +621,16 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
                 gpuTimes?.End(context);
                 if (zones?.NeedsBackdrop == true)
                     zones.SampleBackdrop(device, context, backBuffer, scaler!);
-                long submit = Stopwatch.GetTimestamp();
                 zoneProbe?.Sample(context, backBuffer);
+                trace.Stage = "present";
+                heartbeat?.Write(20, 4);
+                long submit = trace.LastSubmit = Stopwatch.GetTimestamp();
                 var result = swapChain.Present(1, PresentFlags.None);
+                trace.Presented(Stopwatch.GetTimestamp());
                 result.CheckError();
+                trace.Stage = "post-present";
+                heartbeat?.Write(20, 5);
+                if (sampleDue || !workspaceReadySignaled) ReportProgress(presents, false);
                 slotAvailable = false;
                 if (result.Code == 0)
                 {
@@ -753,7 +813,7 @@ internal sealed class ProjectionRenderer(ProjectedWindows? zones, Func<int> read
     private void RecordPresent(long submit, double elapsedSeconds)
     {
         presents++;
-        submitTimes.Add(Stopwatch.GetElapsedTime(submit).TotalMilliseconds, elapsedSeconds);
+        submitTimes.Add(Stopwatch.GetElapsedTime(submit, trace.LastReturn).TotalMilliseconds, elapsedSeconds);
         if (lastPresent != 0)
             presentIntervals.Add(Stopwatch.GetElapsedTime(lastPresent, submit).TotalMilliseconds, elapsedSeconds);
         lastPresent = submit;

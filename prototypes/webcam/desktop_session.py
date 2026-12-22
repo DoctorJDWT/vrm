@@ -2,6 +2,7 @@
 import ctypes
 from ctypes import wintypes
 import json
+import mmap
 import os
 import re
 import uuid
@@ -9,6 +10,7 @@ import winreg
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tkinter as tk
 from tkinter import filedialog
@@ -215,6 +217,43 @@ class PreviewStartupError(RuntimeError):
     pass
 
 
+class ProjectionWatchdog:
+    sample = struct.Struct('<QIIII')
+    stages = ('display-check', 'wait-for-slot', 'capture/background', 'compose', 'present', 'post-present')
+    timeout = 20
+
+    def __init__(self, resources, name):
+        self.mapping = resources.enter_context(mmap.mmap(-1, self.sample.size, tagname=name))
+        self.last_tick = 0
+        self.last_progress = self.last_poll = None
+        self.armed = False
+
+    def check(self, now, active):
+        tick, frames, timeouts, idle, stage = self.sample.unpack_from(self.mapping)
+        if active and tick and not self.armed:
+            print(f'Projection watchdog armed after first frame ({self.timeout}s timeout).', flush=True)
+            self.armed = True
+        gap = self.last_poll is None or now - self.last_poll > 3
+        self.last_poll = now
+        if not active or not tick or gap or tick != self.last_tick:
+            self.last_tick = tick
+            self.last_progress = now
+            return None
+        elapsed = now - self.last_progress
+        if elapsed < self.timeout:
+            return None
+        try:
+            api.GetCursorPos()
+        except pywintypes.error:
+            self.last_progress = now
+            return None
+        if self.sample.unpack_from(self.mapping)[0] != tick:
+            return None
+        location = self.stages[stage] if stage < len(self.stages) else 'unknown'
+        return (f'no render progress for {elapsed:.1f}s; stage={location}, presents={frames}, '
+                f'slot_timeouts={timeouts}, last_idle={bool(idle)}, qpc={tick}')
+
+
 class WorkspacePower:
     def __init__(self, resources):
         self.suspended = False
@@ -317,6 +356,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     wallpaper_title = "VRM Wallpaper " + uuid.uuid4().hex
     from layout_preview import LayoutPreview
     channel = "Local\\VRMLayout-" + uuid.uuid4().hex
+    watchdog = None if verify else ProjectionWatchdog(resources, channel + '-progress')
     settings_event = win32event.CreateEvent(None, False, False, channel + "-settings")
     resources.callback(settings_event.Close)
     restart_event = win32event.CreateEvent(None, False, False, channel + "-restart")
@@ -468,6 +508,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 requested = None
             close()
         elif power and (power.suspended or power.screen_off) and requested is None and not close_requested:
+            watchdog.check(time.monotonic(), False)
             controls.after(200, poll)
             return
         elif power and power.resumed and requested is None and not close_requested:
@@ -477,6 +518,14 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         elif win32event.WaitForSingleObject(restart_event, 0) == 0 and requested is None and not close_requested:
             requested = "restart"
             close()
+        if watchdog and requested is None and not close_requested and child.poll() is None:
+            ready = win32event.WaitForSingleObject(ready_event, 0) == 0
+            if stall := watchdog.check(time.monotonic(), ready):
+                print(f'{time.strftime("%Y-%m-%d %H:%M:%S")}  Projection watchdog PID {child.pid}: '
+                      f'{stall}; recovering {output}, sources={devices}', file=sys.stderr, flush=True)
+                requested = 'recover-display'
+                controls.quit()
+                return
         if on_ready and win32event.WaitForSingleObject(ready_event, 0) == 0:
             callback, on_ready = on_ready, None
             try:
@@ -488,7 +537,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         if not reopen and verification is None:
             sync_camera_visibility()
         now = time.monotonic()
-        if controls.winfo_viewable() and current_section.get() == performance_page:
+        if controls.winfo_viewable() and active_page == performance_page:
             refresh_performance()
         if window_workspace and window_workspace.manager:
             main_label = (f"Windows primary display: {hybrid_home}" if hybrid_home else
@@ -726,7 +775,10 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         bridge.enable_presence(auto_hide)
         camera_enabled.set(auto_hide)
         reveal_choice.set(reveal_options[int(manual_reveal)])
-        reveal_selector.configure(state="readonly" if auto_hide else "disabled")
+        if auto_hide:
+            reveal_row.grid()
+        else:
+            reveal_row.grid_remove()
 
     def set_camera_visibility(hide, manual):
         nonlocal auto_hide, manual_reveal
@@ -933,7 +985,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 ms.save(candidate, destination=profile)
             except OSError as error:
                 hinged.set(settings["Center"].get("hinged_sides", False))
-                panel.prompt("Hinged sides", str(error))
+                panel.prompt("Move sides with Center", str(error))
                 return
             settings.update(candidate)
         def apply_hinges():
@@ -1001,6 +1053,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             editing_layout = False
             if child.poll() is None and gui.IsWindow(hwnd) and requested is None:
                 refresh_layout_controls()
+                panel.use_panel_size()
                 show_panel(hwnd, launcher)
             else:
                 physical_controls(False)
@@ -1078,83 +1131,72 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     tutorial_pending = not verify and not ms.load_preference(tutorial_path, False)
     displays_page = "Displays"
     performance_page = "Performance"
-    destinations = SECTIONS
     section_path = ms.PATH.with_name("settings-section.json")
-    active_page = remembered_page(ms.load_preference(section_path, destinations[0]))
+    active_page = remembered_page(ms.load_preference(section_path, displays_page))
     if layout_notice:
         active_page = displays_page
-    current_section = tk.StringVar(controls, active_page)
+    panel.use_panel_size()
     workspace_mode = "Hybrid" if hybrid_home else "Window" if window_workspace else "Monitor"
     panel.itemconfigure(panel.title, text=f"Settings   ·   {workspace_mode} mode")
     controls.title(f"VRM Settings — {workspace_mode} mode")
-    pages = {name: ttk.Frame(panel.body) for name in destinations}
+    pages = {name: ttk.Frame(panel.body) for name in SECTIONS}
     for page in pages.values():
         page.columnconfigure(0, weight=1)
-    rail = ttk.Frame(panel.scroll_area, padding=(gap, gap))
-    compact_nav = ttk.Frame(panel.scroll_area, padding=(gap, gap))
-    ttk.Label(compact_nav, text="Section").pack(side="left", padx=(0, gap))
-    section_selector = ttk.Combobox(compact_nav, values=destinations, state="readonly", textvariable=current_section)
-    section_selector.pack(side="left", expand=True, fill="x")
-    rail_buttons = {}
+    tabs = {displays_page: "Displays", "Tracking & input": "Tracking", "General": "Options"}
+    parents = {"Saved layouts": displays_page, "Manual viewer position": "Tracking & input",
+               performance_page: "General", "Appearance": "General", tutorial: displays_page}
+    navigation = ttk.Frame(panel.scroll_area, padding=gap)
+    navigation.grid(row=0, column=0, columnspan=3, sticky="ew")
+    tab_buttons = {}
+    for index, (destination, label) in enumerate(tabs.items()):
+        navigation.columnconfigure(index, weight=1, uniform="tabs")
+        button = ttk.Button(navigation, text=label, command=lambda name=destination: select_section(name))
+        button.grid(row=0, column=index, sticky="ew", padx=gap // 2)
+        tab_buttons[destination] = button
+    back = ttk.Button(navigation, text="Back", style="Nav.TButton", command=lambda: select_section(parents[active_page]))
+    back.grid(row=0, column=0, columnspan=3, sticky="ew")
 
     def select_section(name):
         nonlocal active_page
         if name != active_page:
             pages[active_page].grid_remove()
             active_page = name
-            current_section.set(name)
             pages[name].grid(row=0, column=0, sticky="ew")
             try:
                 ms.save(name, destination=section_path)
             except OSError as error:
                 print(f"Could not remember settings section: {error}", file=sys.stderr)
-        for destination, button in rail_buttons.items():
-            button.configure(style="Selected.Nav.TButton" if destination == name else "Nav.TButton")
-        if performance_apply is not None:
-            if name == performance_page:
-                performance_apply.grid()
-            else:
-                performance_apply.grid_remove()
+        if name in tabs:
+            back.grid_remove()
+            for destination, button in tab_buttons.items():
+                button.configure(style="Selected.Nav.TButton" if destination == name else "Nav.TButton")
+                button.grid()
+        else:
+            for button in tab_buttons.values():
+                button.grid_remove()
+            back.configure(text=f"<  {tabs[parents[name]]}    /    {name}")
+            back.grid()
         refresh_performance()
         panel.resize_to_content()
         panel.viewport.yview_moveto(0)
-
-    for index, name in enumerate(destinations):
-        button = ttk.Button(rail, text=name, style="Nav.TButton", command=lambda name=name: select_section(name))
-        button.grid(row=index, column=0, sticky="ew", pady=(0, gap))
-        rail_buttons[name] = button
-    section_selector.bind("<<ComboboxSelected>>", lambda _: select_section(current_section.get()))
+        focus_section()
 
     def configure_navigation(area):
-        left, top, right, bottom = area
-        wide = right - left >= panel.px(720) and bottom - top >= panel.px(500)
-        tight = right - left < panel.px(390)
-        panel.itemconfigure(panel.title, text=f"Settings · {workspace_mode}" if tight else
-                            f"Settings   ·   {workspace_mode} mode",
+        tight = area[2] - area[0] < panel.px(390)
+        panel.itemconfigure(panel.title, text=f"Settings - {workspace_mode}" if tight else
+                            f"Settings   \u00b7   {workspace_mode} mode",
                             font=("Segoe UI", 13 if tight else 15, "bold"))
-        close_settings.configure(text="Close" if tight else "Close settings")
-        if wide:
-            compact_nav.grid_remove()
-            rail.grid(row=1, column=0, sticky="ns")
-            controls.update_idletasks()
-            panel.rail_width = rail.winfo_reqwidth()
-            panel.minimum_height = rail.winfo_reqheight()
-        else:
-            rail.grid_remove()
-            compact_nav.grid(row=0, column=0, columnspan=3, sticky="ew")
-            panel.rail_width = 0
-            panel.minimum_height = 0
-        panel.width = panel.px(670 if wide else 430)
 
     def focus_section():
         if controls.winfo_viewable():
-            (rail_buttons[active_page] if panel.rail_width else section_selector).focus_set()
+            tab_buttons.get(active_page, back).focus_set()
 
     def section(destination, title):
         frame = ttk.Frame(pages[destination])
         frame.grid(sticky="ew", pady=(0, gap * 2))
         frame.columnconfigure(0, weight=1)
-        ttk.Label(frame, text=title, style="Section.TLabel").grid(sticky="w", pady=(0, gap))
+        if title:
+            ttk.Label(frame, text=title, style="Section.TLabel").grid(sticky="w", pady=(0, gap))
         return frame
 
     def run_action(command):
@@ -1172,10 +1214,10 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     def recenter():
         win32event.SetEvent(bridge.recenter)
 
-    tracking = section("Tracking & input", "Tracking")
+    tracking = section("Tracking & input", "Head tracking")
     action(tracking, "Recenter", recenter)
-    hint(tracking, "Look straight ahead, then select Recenter to set your neutral head position.")
-    action(tracking, "Head movement & workspace aim", lambda: adjust("Center", "Tracking"))
+    action_row(tracking, (("Head movement", lambda: adjust("Center", "Tracking")),
+                          ("Manual position", lambda: select_section("Manual viewer position"))))
     def set_manual_viewer(eye):
         candidate = {role: dict(pane) for role, pane in settings.items()}
         center = candidate["Center"]
@@ -1188,8 +1230,11 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         settings.update(candidate)
         refresh_displays()
 
-    build_manual_viewer(section("Tracking & input", "Manual viewer position"), widgets, settings,
+    build_manual_viewer(section("Manual viewer position", None), widgets, settings,
                         set_manual_viewer, lambda: set_manual_viewer(None))
+    options = section("General", None)
+    action_row(options, (("Appearance", lambda: select_section("Appearance")),
+                         ("Performance", lambda: select_section(performance_page))))
     if not verify:
         def switch_to_windows():
             nonlocal requested
@@ -1211,11 +1256,6 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         else:
             mode = section("General", "Workspace mode")
             action(mode, "Switch to Window mode", switch_to_windows)
-        hint(mode, {
-            "Monitor": "Monitor mode uses a separate Windows display for each monitor. Window mode keeps one desktop and puts apps in zones.",
-            "Window": "Window mode keeps one desktop and puts apps in zones. Monitor mode gives each monitor its own Windows display.",
-            "Hybrid": "Hybrid uses one virtual display as the Windows desktop and app zones around it. Window mode uses the physical desktop.",
-        }[workspace_mode])
         hint(mode, "Switching modes can rearrange Windows desktops and open apps.")
     if layout_notice:
         for destination in (displays_page, tutorial):
@@ -1223,10 +1263,12 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             panel.wrap(notice)
             notice.grid(sticky="ew", pady=(0, gap * 2))
 
-    monitors = section(displays_page, "Arrange zones" if window_workspace else "Arrange displays")
+    monitors = section(displays_page, None)
     screen_width = float(sys.argv[sys.argv.index("--screen-width")+1]) if "--screen-width" in sys.argv else .70
     refresh_displays = build_display_picker(monitors, widgets, settings, devices, screen_width, adjust,
                                             bool(window_workspace), hybrid_home)
+    if not verify:
+        action(monitors, "Saved layouts", lambda: select_section("Saved layouts"))
     source_actions = []
     if window_workspace:
         main_status = tk.StringVar(controls)
@@ -1257,10 +1299,8 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             apply(candidate, active_roles(candidate, capacity), reopen="settings")
             refresh_layout_controls()
         action(monitors, "Import monitor layout", import_monitor_layout)
-        hint(monitors, "Import uses the saved monitor layout for this workspace. Click + to choose an app, or drag a window by its title bar to move it between zones. Use Alt-drag for windows without title bars.")
     if has_hinged_sides:
-        switch(monitors, "Hinged sides", hinged, apply_hinges)
-        hint(monitors, "Attaches Left and Right to Center. Move Center to reposition the group.")
+        switch(monitors, "Move sides with Center", hinged, apply_hinges)
 
     if not verify:
         def apply_saved_layout(layout):
@@ -1279,7 +1319,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
             refresh_layout_controls()
 
         highlight_layout = build_saved_layouts(
-            section(displays_page, "Saved layouts"), widgets, screen_width,
+            section("Saved layouts", None), widgets, screen_width,
             lambda: ms.layout_snapshot(settings, devices), apply_saved_layout)
 
     visibility = section("Tracking & input", "Camera visibility")
@@ -1288,12 +1328,14 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
            lambda: set_camera_visibility(camera_enabled.get(), manual_reveal))
     reveal_options = ("When I return", "Any key or click")
     reveal_choice = tk.StringVar(controls)
-    ttk.Label(visibility, text="Show again").grid(sticky="w")
-    reveal_selector = ttk.Combobox(visibility, values=reveal_options, textvariable=reveal_choice)
-    reveal_selector.grid(sticky="ew", pady=(0, gap))
+    reveal_row = ttk.Frame(visibility)
+    reveal_row.grid(sticky="ew", pady=(0, gap))
+    reveal_row.columnconfigure(1, weight=1)
+    ttk.Label(reveal_row, text="Show again").grid(row=0, column=0, padx=(0, gap))
+    reveal_selector = ttk.Combobox(reveal_row, values=reveal_options, textvariable=reveal_choice, state="readonly")
+    reveal_selector.grid(row=0, column=1, sticky="ew")
     reveal_selector.bind("<<ComboboxSelected>>", lambda _: run_action(
         lambda: set_camera_visibility(auto_hide, reveal_choice.get() == reveal_options[1])))
-    hint(visibility, "After auto-hide, choose whether your return or a key press or click brings the workspace back.")
     camera_status = ttk.Label(visibility, style="Status.TLabel")
     panel.wrap(camera_status)
     camera_status.grid(sticky="ew")
@@ -1323,10 +1365,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 panel.prompt(HIGH_REFRESH_LABEL, str(error))
 
         switch(display_section, HIGH_REFRESH_LABEL, high_refresh, save_refresh)
-        hint(display_section, "Uses a faster rate up to 165 Hz when your display and Center support it. "
-             "Takes effect the next time you enter Monitor mode.")
-    hint(display_section, "To change one display's resolution or refresh rate, select it in Displays and open Display mode." if not window_workspace else
-         "Select a zone in Displays to change its source or dimensions.")
+        hint(display_section, "Up to 165 Hz. Applies next time you enter Monitor mode.")
 
     overlay = section(performance_page, "On-screen display")
     overlay_visible = tk.BooleanVar(controls)
@@ -1344,7 +1383,6 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
 
     overlay_switch = switch(overlay, "Show FPS overlay", overlay_visible, set_overlay)
     overlay_switch.state(["disabled"])
-    performance_apply = None
     priority_roles = ["Center", *(role for role in devices if role != "Center")]
     last_performance = None
     fps_overlay_visible = None
@@ -1437,9 +1475,9 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                 panel.prompt("Performance settings", "Settings were saved. Restart the workspace to apply them.")
             refresh_performance()
 
-        performance_apply = ttk.Button(panel.footer, text="Apply priority", style="Apply.TButton",
+        performance_apply = ttk.Button(performance, text="Apply priority", style="Apply.TButton",
                                        command=lambda: run_action(apply_performance))
-        performance_apply.grid(row=0, column=0, sticky="ew", padx=(0, gap))
+        performance_apply.grid(row=2, column=0, sticky="w", pady=(gap, 0))
 
     if window_workspace:
         gestures = section("Tracking & input", "Hand gestures")
@@ -1451,12 +1489,6 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         hand_status = ttk.Label(gestures, style="Status.TLabel")
         panel.wrap(hand_status)
         hand_status.grid(sticky="ew")
-
-    shortcuts = section("Tracking & input", "Shortcuts")
-    shortcut_hint = ttk.Label(shortcuts, text="Escape closes settings or cancels layout edits. Ctrl+Alt+F12 closes the workspace.",
-                              style="Status.TLabel")
-    panel.wrap(shortcut_hint)
-    shortcut_hint.grid(sticky="ew")
 
     theme_section = section("Appearance", "Theme")
     theme_path = ms.PATH.with_name("workspace-theme.json")
@@ -1532,9 +1564,12 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     startup_enabled = tk.BooleanVar(controls)
     startup_switch = switch(startup, "Start with Windows", startup_enabled, set_startup)
     update_startup_button()
+
     panel.footer.columnconfigure(0, weight=1)
-    close_settings = ttk.Button(panel.footer, text="Close settings", command=dismiss)
-    close_settings.grid(row=0, column=1, sticky="e")
+    ttk.Button(panel.footer, text="Help", command=lambda: select_section(tutorial)).grid(
+        row=0, column=0, sticky="e", padx=gap)
+    ttk.Button(panel.footer, text="Close", command=dismiss).grid(row=0, column=1)
+
     def open_logs():
         folder = ms.PATH.parent / "logs"
         try:
@@ -1543,12 +1578,19 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         except OSError as error:
             panel.prompt("Session logs", str(error))
 
-    diagnostics = section(performance_page, "Diagnostics")
-    action(diagnostics, "Open session logs", open_logs)
-    hint(diagnostics, "Compare distinct frame rates with the FPS overlay. A still desktop may not produce new frames.")
     build_tutorial(section, widgets, tutorial, window_mode=bool(window_workspace), hybrid_home=hybrid_home,
                    single_pane=len(devices) == 1, verify=verify, recenter=recenter, adjust=adjust)
     recovery_section = section(tutorial, "Desktop recovery")
+    if not window_workspace and not verify:
+        physical_primary = tk.BooleanVar(controls, bool(displays().get(output, {}).get("Flags", 0) & 1))
+
+        def change_primary():
+            nonlocal requested
+            requested = "physical-primary" if physical_primary.get() else "center-primary"
+            close()
+
+        switch(recovery_section, "Keep physical display primary for UAC", physical_primary, change_primary)
+        hint(recovery_section, "For missing administrator prompts. Briefly restarts projection. The taskbar and some games may move to the physical display. While enabled, Ctrl+Alt+F8 opens Settings.")
     recovery_hint = ttk.Label(recovery_section, text="Restore physical desktop closes the workspace and returns Windows to its prior display layout.",
                               style="Status.TLabel")
     panel.wrap(recovery_hint)
@@ -1558,6 +1600,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
     support = section(tutorial, "Troubleshooting")
     hint(support, "If a monitor disappears after wake, let Windows reconnect it. If the layout is still missing, restore the physical desktop and reopen VRM.")
     action(support, "Open session logs", open_logs)
+    hint(section(tutorial, "Shortcuts"), "Escape closes settings or cancels layout edits. Ctrl+Alt+F12 closes the workspace.")
 
     pages[active_page].grid(row=0, column=0, sticky="ew")
     select_section(active_page)
@@ -1629,6 +1672,7 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
                                       "VRM_HOME_ZONE_INDEX": str(list(devices).index(hybrid_home)) if hybrid_home else "0",
                                       "VRM_SETTINGS_EVENT": channel + "-settings",
                                       "VRM_RESTART_EVENT": channel + "-restart",
+                                      "VRM_PROGRESS_MAP": channel + "-progress" if watchdog else "",
                                       "VRM_RECENTER_EVENT": channel + "-recenter",
                                       "VRM_WORKSPACE_READY_EVENT": channel + "-ready"},
                                  stderr=subprocess.STDOUT if render_log else sys.stderr)
@@ -1665,12 +1709,14 @@ def _run_preview(resources, devices, output, verify, settings, layout_notice, ca
         if window_workspace and hands_enabled:
             poll_hands()
         controls.after(0, poll_settings)
-        if child.poll() is None and requested != "resume-workspace":
+        if child.poll() is None and requested not in ("resume-workspace", "recover-display"):
             controls.mainloop()
         # Tk can exit before the renderer (for example after a UI shutdown).
         # Do not block recovery indefinitely waiting for a still-running child.
         _stop_projector(child, close)
-        if requested == "resume-workspace":
+        if requested in ("resume-workspace", "recover-display"):
+            if stop_event and win32event.WaitForSingleObject(stop_event, 0) == 0:
+                return None
             return requested
         if exit_code := child.wait():
             pose_code = pose.poll()
@@ -1910,6 +1956,21 @@ def detach(name):
     stage(name, mode)
 
 
+def restart_host(mode, args, transition):
+    entry = Path(sys.argv[0]).resolve()
+    if entry.name == "workspace.py":
+        command = [sys.executable, "-E", "-s", "-B", str(entry)]
+    else:
+        command = [sys.executable, "-Bu", str(entry), *args]
+    state = {"mode": mode}
+    if transition:
+        state.update(home=transition.home, returning=transition.workspace.returning)
+    print(f"Restarting VRM host in {mode} mode.", flush=True)
+    subprocess.Popen(command, env={**os.environ, "VRM_RESTART_STATE": json.dumps(state)},
+                     stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def launch(first_run=None, *, adapter_session=None):
     global shutdown_event
     USER.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -1947,13 +2008,14 @@ def launch(first_run=None, *, adapter_session=None):
             cover.close()
             restore_fullscreen_windows(fullscreen)
 
-    def ready(mode):
+    def ready(mode, center_device=None):
         if mode == "monitor":
-            restore_fullscreen_windows(fullscreen, virtual_workspace=True)
+            restore_fullscreen_windows(fullscreen, virtual_workspace=True, center_device=center_device)
         if cover:
             cover.close()
         ms.save(mode, destination=mode_path)
 
+    restart_state = os.environ.pop("VRM_RESTART_STATE", None)
     interactive = "--verify-refresh" not in sys.argv
     with recovery.session_guard(sys.modules[__name__], sys.argv[1:], startup if interactive else None) as stop_event, ExitStack() as adapters_scope:
         if stop_event is None:
@@ -1976,9 +2038,17 @@ def launch(first_run=None, *, adapter_session=None):
             if any(flag in args for flag in ("--monitor-mode", "--verify-refresh", "--center-only", "--isolated-adapters")):
                 mode = "monitor"
             args = [arg for arg in args if arg not in ("--window-mode", "--monitor-mode", "--hybrid-mode", "--sign-in")]
-            from window_zones import WindowModeChange
+            from window_zones import WindowModeChange, WindowWorkspace
 
+            width = float(args[args.index("--screen-width")+1]) if "--screen-width" in args else .70
             transition = None
+            if restart_state:
+                state = json.loads(restart_state)
+                mode = state["mode"]
+                if mode in ("window", "hybrid"):
+                    workspace = WindowWorkspace(width)
+                    workspace.returning = {int(hwnd): tuple(entry) for hwnd, entry in state["returning"].items()}
+                    transition = WindowModeChange(mode, workspace, state["home"])
             from_window = False
             notice = ""
             next_mode = None
@@ -1998,7 +2068,6 @@ def launch(first_run=None, *, adapter_session=None):
                         connected_roles = None
                     from window_zones import run
                     sys.argv[1:] = [a for a in args if a != "--persistent-adapters"]
-                    width = float(args[args.index("--screen-width")+1]) if "--screen-width" in args else .70
                     resume = {"workspace": transition.workspace} if transition else {}
                     result = run(shutdown_event, width, lambda: ready("window"), notice, **resume)
                     from_window = True
@@ -2030,15 +2099,15 @@ def launch(first_run=None, *, adapter_session=None):
                                              home=transition.home if transition else None)
                         else:
                             if roles:
-                                def monitor_ready():
+                                def monitor_ready(center_device=None):
                                     nonlocal pending_layout, layout_error
                                     if pending_layout:
                                         ms.save(pending_layout.settings)
                                     pending_layout = layout_error = None
-                                    ready("monitor")
+                                    ready("monitor", center_device)
                                 result = session(monitor_ready, roles=roles, pending=pending_layout, notice=layout_error)
                             else:
-                                result = session(lambda: ready("monitor"))
+                                result = session(lambda center=None: ready("monitor", center))
                     except ChangeAdapterLayout as change:
                         pending_layout = change
                         continue
@@ -2066,6 +2135,8 @@ def launch(first_run=None, *, adapter_session=None):
                 next_mode = transition.mode if transition else result
                 if next_mode in ("restart", "recover-display", "resume-workspace"):
                     if win32event.WaitForSingleObject(shutdown_event, 0) == 0:
+                        return
+                    if next_mode == "restart":
                         break
                     if next_mode == "recover-display":
                         now = time.monotonic()
@@ -2090,16 +2161,19 @@ def launch(first_run=None, *, adapter_session=None):
                     break
         finally:
             shutdown_event = None
+    if next_mode == "restart":
+        restart_host(mode, args, transition)
 
 
-def restore_fullscreen_windows(windows, *, virtual_workspace=False):
+def restore_fullscreen_windows(windows, *, virtual_workspace=False, center_device=None):
     if not windows:
         return
     current = displays()
     monitors = {}
     if virtual_workspace:
         virtual = {name for names in virtual_groups().values() for name in names}
-        center = next((info["Monitor"] for name, info in current.items() if name in virtual and info["Flags"] & 1), None)
+        center = next((info["Monitor"] for name, info in current.items() if name in virtual and
+                       (name == center_device if center_device else info["Flags"] & 1)), None)
     else:
         for name, info in current.items():
             try:
@@ -2416,7 +2490,7 @@ def native_rects(settings, roles):
     return rects
 
 
-def apply_layout(output, devices, settings):
+def apply_layout(output, devices, settings, *, physical_primary=False):
     rects = native_rects(settings, devices)
     physical = api.EnumDisplaySettings(output, -1)
     preference = ms.load_preference(recovery.PATH.with_name("physical-output-mode.json"), {})
@@ -2427,6 +2501,11 @@ def apply_layout(output, devices, settings):
         physical.DisplayFrequency = preference["refresh_hz"]
     rightmost = max(rects, key=lambda r: rects[r][2])
     positions = {output: (rects[rightmost][2], rects[rightmost][1])}
+    if physical_primary:
+        dx, dy = positions[output]
+        rects = {role: (left-dx, top-dy, right-dx, bottom-dy)
+                 for role, (left, top, right, bottom) in rects.items()}
+        positions[output] = (0, 0)
     modes = {output: physical}
     for role,name in devices.items():
         p = settings[role]
@@ -2458,7 +2537,8 @@ def apply_layout(output, devices, settings):
             foreign = {name for name in foreign if recovery.monitor_id(name) not in saved}
         if foreign:
             raise RuntimeError(f"Unexpected physical output appeared: {sorted(foreign)[0]}")
-    for name in (heads[0], output, *heads[1:]):
+    primary = output if physical_primary else devices["Center"]
+    for name in sorted(positions, key=lambda name: name != primary):
         x,y = positions[name]
         mode = modes[name]
         mode.Position_x, mode.Position_y = x,y
@@ -2467,11 +2547,12 @@ def apply_layout(output, devices, settings):
             mode.Fields |= con.DM_PELSWIDTH | con.DM_PELSHEIGHT | con.DM_DISPLAYORIENTATION | con.DM_DISPLAYFREQUENCY
         elif requested_physical:
             mode.Fields |= con.DM_PELSWIDTH | con.DM_PELSHEIGHT | con.DM_DISPLAYFREQUENCY
-        stage(name, mode, name == heads[0])
-        if name == heads[0]:
+        stage(name, mode, name == primary)
+        if name == primary:
             for spare in sorted(extra):
                 detach(spare)
     commit()
+    return {name: rects[role] for role, name in devices.items()}
 
 
 def projector_path():
@@ -2479,7 +2560,7 @@ def projector_path():
     return installed if installed.exists() else HERE.parents[1] / "bin/Release/net10.0-windows10.0.26100.0/Vrm.exe"
 
 
-def configure(output, selected_slots, settings):
+def configure(output, selected_slots, settings, *, physical_primary=False):
     # PnP can renumber a new adapter's GDI outputs during the first mode change.
     # Resolve its registry slot again if the topology changes while settling.
     for attempt in range(4):
@@ -2489,19 +2570,17 @@ def configure(output, selected_slots, settings):
         except (KeyError, IndexError):
             time.sleep(.5)
             continue
-        center = devices["Center"]
+        primary = output if physical_primary else devices["Center"]
         try:
-            apply_layout(output, devices, settings)
+            expected = apply_layout(output, devices, settings, physical_primary=physical_primary)
         except (pywintypes.error, RuntimeError):
             if attempt == 3 or virtual_groups() == groups:
                 raise
             continue
-        rects = native_rects(settings, devices)
-        expected = {name: rects[role] for role, name in devices.items()}
         for _ in range(8):
             time.sleep(.25)
             active = displays()
-            if (set(active) != {*devices.values(), output} or not active[center]["Flags"] & 1 or
+            if (set(active) != {*devices.values(), output} or not active[primary]["Flags"] & 1 or
                     any(active[name]["Monitor"] != rect for name, rect in expected.items())):
                 break
         else:
@@ -2551,6 +2630,13 @@ def projection_signature(output, devices):
 
 
 def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pending=None, notice=None):
+    primary_path = ms.PATH.with_name("physical-primary.json")
+    physical_primary = ms.load_preference(primary_path, False) is True
+    previous_primary = None
+
+    def configure_monitors(slots, profile):
+        return configure(output, slots, profile, physical_primary=physical_primary)
+
     groups = virtual_groups()
     slots = {name: (key, i) for key, names in groups.items() for i, name in enumerate(names)}
     available = [slots[name] for name in heads]
@@ -2581,13 +2667,13 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
         if shutdown_event is not None and win32event.WaitForSingleObject(shutdown_event, 0) == 0:
             return
     try:
-        devices, active = configure(output, selected_slots, settings)
+        devices, active = configure_monitors(selected_slots, settings)
     except (ValueError, RuntimeError, pywintypes.error):
         if verify or roles or settings == ms.defaults():
             raise
         settings = ms.defaults()
         selected_slots = base_slots
-        devices, active = configure(output, selected_slots, settings)
+        devices, active = configure_monitors(selected_slots, settings)
         layout_notice = "Using a temporary default layout. Your saved layout is preserved."
     rollback = None
     reopen = pending.reopen if pending else None
@@ -2596,12 +2682,16 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
         signature = projection_signature(output, devices) if roles and not verify and not reattaching else None
         try:
             def layout_ready():
+                nonlocal previous_primary
+                if previous_primary is not None:
+                    previous_primary = None
+                    ms.save(physical_primary, destination=primary_path)
                 if rollback:
                     ms.save(settings)
                 if on_ready:
-                    on_ready()
+                    on_ready(devices["Center"])
             request = run_preview(devices, output, verify, settings, layout_notice, capacity, reopen,
-                                  layout_ready if not verify and (on_ready or rollback) else None)
+                                  layout_ready if not verify and (on_ready or rollback or previous_primary is not None) else None)
             if (request == 'recover-display' and signature is not None and not rollback and not pending
                     and signature == projection_signature(output, devices)):
                 print('Display layout unchanged; reconnecting projection without detaching monitors.', flush=True)
@@ -2610,8 +2700,19 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
                 continue
             on_ready = None
         except PreviewStartupError as error:
+            if previous_primary is not None:
+                physical_primary, previous_primary = previous_primary, None
+                devices, _ = configure_monitors(selected_slots, settings)
+                layout_notice = f"The previous primary display was restored. {error}"
+                continue
             if reattaching:
                 return 'recover-display'
+            if physical_primary and not verify and not rollback and not pending:
+                physical_primary = False
+                devices, _ = configure_monitors(selected_slots, settings)
+                layout_notice = f"Using Center as primary for this session. {error}"
+                reopen = "settings"
+                continue
             if verify or roles:
                 raise
             if rollback is not None:
@@ -2620,7 +2721,7 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
                 selected_slots = {role: slot for role, slot in selected_slots.items() if role in base_slots}
             else:
                 raise
-            devices, _ = configure(output, selected_slots, settings)
+            devices, _ = configure_monitors(selected_slots, settings)
             rollback = None
             reopen = None
             layout_notice = f"The previous monitor layout was restored. {error}"
@@ -2632,18 +2733,29 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
             break
         if request in ("window", "restart", "recover-display", "resume-workspace"):
             return request
+        if request in ("physical-primary", "center-primary"):
+            previous_primary = physical_primary
+            physical_primary = request == "physical-primary"
+            reopen = "settings"
+            try:
+                devices, _ = configure_monitors(selected_slots, settings)
+            except (ValueError, RuntimeError, OSError, pywintypes.error) as error:
+                physical_primary, previous_primary = previous_primary, None
+                devices, _ = configure_monitors(selected_slots, settings)
+                layout_notice = f"The previous primary display was restored. {error}"
+            continue
         candidate, reopen = request
         if roles and tuple(active_roles(candidate, capacity)) != roles:
             raise ChangeAdapterLayout(candidate, reopen)
         next_slots = (selected_slots if verify and not reopen else
                       {role: available[role] for role in active_roles(candidate, capacity)})
         try:
-            devices, _ = configure(output, next_slots, candidate)
+            devices, _ = configure_monitors(next_slots, candidate)
             rollback = selected_slots, settings
             settings = candidate
             selected_slots = next_slots
         except (ValueError, RuntimeError, OSError, pywintypes.error) as error:
-            devices, _ = configure(output, selected_slots, settings)
+            devices, _ = configure_monitors(selected_slots, settings)
             reopen = None
             layout_notice = f"The previous layout was restored. {error}"
         verify = False

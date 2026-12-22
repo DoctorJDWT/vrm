@@ -35,6 +35,10 @@ class FullscreenPlacement(unittest.TestCase):
                 self.assertEqual(rect, center)
                 session.restore_fullscreen_windows(windows)
                 self.assertEqual(rect, original)
+            current["physical"]["Flags"] = 1
+            current["center"] = {"Flags": 0, "Monitor": (-3840, 0, 0, 2160)}
+            session.restore_fullscreen_windows(windows, virtual_workspace=True, center_device="center")
+            self.assertEqual(rect, current["center"]["Monitor"])
             owner.return_value = (1, 99)
             session.restore_fullscreen_windows(windows, virtual_workspace=True)
-            self.assertEqual(moved.call_count, 6)
+            self.assertEqual(moved.call_count, 7)

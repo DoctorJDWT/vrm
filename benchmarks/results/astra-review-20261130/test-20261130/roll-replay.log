@@ -1,0 +1,25 @@
+OpenCV 5.0.0 NumPy 2.4.6 cache C:\Users\DOCTOR~1\AppData\Local\Temp\vrm-temporal-qualification
+REPETITION 1
+[ WARN:0@0.119] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+[ WARN:0@0.124] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+head-pose-face-detection-female.mp4 upright / roll detections [1479, 1597] p50/p95 ms [[3.295, 4.265], [3.35, 4.404]] mean ms [3.426, 3.493]
+head-pose-face-detection-male.mp4 upright / roll detections [1567, 1587] p50/p95 ms [[3.133, 4.224], [3.166, 4.292]] mean ms [3.308, 3.346]
+Held-out tilt, frames 250..299: eye midpoint inside face region [27, 49]
+asl_hand.25fps.mp4 upright / roll detections [0, 0] p50/p95 ms [[3.15, 4.41], [3.11, 4.387]] mean ms [3.355, 3.318]
+wall upright / roll detections [0, 0] p50/p95 ms [[3.807, 4.554], [3.885, 4.63]] mean ms [3.76, 3.849]
+REPETITION 2
+[ WARN:0@31.860] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+[ WARN:0@31.863] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+head-pose-face-detection-female.mp4 upright / roll detections [1479, 1597] p50/p95 ms [[3.085, 4.134], [3.108, 4.189]] mean ms [3.242, 3.274]
+head-pose-face-detection-male.mp4 upright / roll detections [1567, 1587] p50/p95 ms [[3.141, 4.24], [3.206, 4.278]] mean ms [3.324, 3.352]
+Held-out tilt, frames 250..299: eye midpoint inside face region [27, 49]
+asl_hand.25fps.mp4 upright / roll detections [0, 0] p50/p95 ms [[3.292, 4.312], [3.301, 4.33]] mean ms [3.49, 3.43]
+wall upright / roll detections [0, 0] p50/p95 ms [[3.042, 4.072], [3.023, 4.07]] mean ms [3.166, 3.192]
+REPETITION 3
+[ WARN:0@62.390] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+[ WARN:0@62.394] global net_impl_backend.cpp:345 cv::dnn::dnn5_v20260605::Net::Impl::setPreferableTarget Targets are not supported by the new graph engine for now
+head-pose-face-detection-female.mp4 upright / roll detections [1479, 1597] p50/p95 ms [[3.04, 4.102], [3.073, 4.15]] mean ms [3.19, 3.21]
+head-pose-face-detection-male.mp4 upright / roll detections [1567, 1587] p50/p95 ms [[3.068, 4.169], [3.079, 4.152]] mean ms [3.217, 3.223]
+Held-out tilt, frames 250..299: eye midpoint inside face region [27, 49]
+asl_hand.25fps.mp4 upright / roll detections [0, 0] p50/p95 ms [[3.044, 4.104], [3.033, 4.039]] mean ms [3.184, 3.15]
+wall upright / roll detections [0, 0] p50/p95 ms [[3.156, 4.16], [3.026, 4.116]] mean ms [3.277, 3.189]

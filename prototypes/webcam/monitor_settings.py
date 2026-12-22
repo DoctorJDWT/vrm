@@ -367,8 +367,10 @@ class LayoutEditor:
         self.inspector.withdraw()
         self.inspector.title("VRM layout controls")
         glass = self.glass = Glass(self.inspector, "Edit zone layout" if window_zones else "Edit monitor layout", dialog.destroy, on_move)
-        gap = glass.px(8)
+        glass.use_panel_size()
+        gap = glass.px(6)
         self.map = DisplayMap(glass.body, glass, self.start_map_drag, colors)
+        self.map.configure(height=glass.px(96))
         self.map.grid(sticky="ew", pady=(0, gap))
         self.map.bind("<B1-Motion>", self.move_on_map)
         self.map.bind("<ButtonRelease-1>", lambda _: self.finish_drag())
@@ -435,7 +437,10 @@ class LayoutEditor:
         self.headers = {}
         self.field_sections = {}
         self.expanded = set()
-        transforms = ttk.Frame(glass.body)
+        precision = "Precise placement"
+        self.headers[precision] = ttk.Button(glass.body, command=lambda: self.toggle_section(precision))
+        self.headers[precision].grid(sticky="ew", pady=(0, gap))
+        transforms = self.sections[precision] = ttk.Frame(glass.body)
         transforms.grid(sticky="ew")
         for column in range(3):
             transforms.columnconfigure(column, weight=1, uniform="transform")
@@ -451,9 +456,10 @@ class LayoutEditor:
             field.bind("<Return>", self.field_change)
             field.bind("<FocusOut>", self.field_change)
             self.fields[key] = variable, field
-        self.placement_hint = ttk.Label(glass.body, style="Status.TLabel")
+            self.field_sections[key] = precision
+        self.placement_hint = ttk.Label(transforms, style="Status.TLabel")
         glass.wrap(self.placement_hint)
-        self.placement_hint.grid(sticky="ew", pady=(gap, 0))
+        self.placement_hint.grid(columnspan=3, sticky="ew", pady=(gap, 0))
 
         def toggle_snap():
             enabled = self.snap.get()
@@ -467,6 +473,7 @@ class LayoutEditor:
 
         ttk.Checkbutton(glass.body, text="Snap to grid and monitors", variable=self.snap,
                         command=toggle_snap, style="Switch.TCheckbutton").grid(sticky="w", pady=gap)
+        transforms.grid_remove()
         groups = {
             "Size & shape": [("diagonal_inches", "Screen diagonal"), ("ratio", "Frame ratio"), ("curvature", "Curvature")],
             "Display mode": [("resolution_ratio", "Aspect ratio"), ("resolution", "Resolution"),

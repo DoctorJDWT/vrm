@@ -23,8 +23,6 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
     private bool waitingForPane;
     private bool editing;
     private SnippingControls? snipping;
-    private Rectangle? captureOrigin;
-    private long captureRequestedAt;
     private float[]? presentedPose;
     // The mouse hook builds seam geometry only when a move attempts to leave a pane.
     private PointerProjection? crossingProjection;
@@ -112,32 +110,8 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
                 queueKeyboardReveal();
                 return 1;
             }
-            if ((message == keyDown || message == systemKeyDown) &&
-                key is (uint)Keys.S or (uint)Keys.R && !IsKeyDown((int)key) &&
-                IsKeyDown((int)Keys.ShiftKey) && (IsKeyDown((int)Keys.LWin) || IsKeyDown((int)Keys.RWin)))
-            {
-                captureOrigin = CaptureDisplay();
-                captureRequestedAt = Environment.TickCount64;
-            }
         }
         return CallNextHookEx(0, code, message, data);
-    }
-
-    private static bool IsKeyDown(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
-
-    private Rectangle CaptureDisplay()
-    {
-        if (editing || hidden) return output;
-        int pane = PaneAt(Cursor.Position);
-        return panes[pane < 0 ? 0 : pane].Source;
-    }
-
-    private Rectangle TakeCaptureOrigin()
-    {
-        Rectangle target = captureOrigin is Rectangle origin && Environment.TickCount64 - captureRequestedAt < 5000
-            ? origin : CaptureDisplay();
-        captureOrigin = null;
-        return target;
     }
 
     public bool SetEditing(bool enable)
@@ -175,8 +149,7 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
         waitingForPane = !source.Contains(Cursor.Position);
 
         InstallHook();
-        InstallKeyboardHook();
-        snipping = new SnippingControls(projector, output, TakeCaptureOrigin, () => !editing && !hidden, () =>
+        snipping = new SnippingControls(projector, output, () => !editing && !hidden, () =>
         {
             if (editing || hidden) DesktopInput.SetPointerClip(output);
             SnippingEnded?.Invoke();
