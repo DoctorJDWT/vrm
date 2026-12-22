@@ -37,6 +37,9 @@ internal static class Program
                 return 0;
             }
 
+            if (args is ["--ensure-virtual-sdr", _, ..])
+                return DisplaySignals.EnsureSdr(args.Skip(1), DisplaySignals.Read()) ? 2 : 0;
+
             var options = Parse(args);
             Screen FindDisplay(string number) => screens.SingleOrDefault(screen => DisplayNumber(screen) == number)
                 ?? throw new ArgumentException($"Display {number} is unavailable. Run with --list.");
@@ -55,7 +58,7 @@ internal static class Program
                 using var workspace = new Projector(output, zones, 0, false, true,
                     new ProjectedWindows(count, desktop.Bounds, desktop != output) { MainZone = Math.Clamp(home, 0, count - 1) });
                 Application.Run(workspace);
-                return workspace.Failed ? 1 : 0;
+                return workspace.ExitCode;
             }
             bool mirror = options.ContainsKey("--mirror-desktop");
             var source = mirror ? output : Find("--source");
@@ -94,7 +97,7 @@ internal static class Program
                 }
                 using var projector = new Projector(output, layouts, seconds, split, tracked);
                 Application.Run(projector);
-                return projector.Failed ? 1 : 0;
+                return projector.ExitCode;
             }
             finally
             {
@@ -265,8 +268,8 @@ internal sealed record PaneLayout(Screen Screen, Rectangle Destination, Rectangl
     public bool Scales => Destination.Size != Source.Size;
 
     public Point SourcePoint(Point position) => new(
-        Source.X + (int)((long)(position.X - Destination.X) * Source.Width / Destination.Width),
-        Source.Y + (int)((long)(position.Y - Destination.Y) * Source.Height / Destination.Height));
+        Source.X + (int)(((long)(position.X - Destination.X) * 2 + 1) * Source.Width / (2L * Destination.Width)),
+        Source.Y + (int)(((long)(position.Y - Destination.Y) * 2 + 1) * Source.Height / (2L * Destination.Height)));
 }
 
 internal sealed class DemoWindow : Form

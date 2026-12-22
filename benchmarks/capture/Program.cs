@@ -35,6 +35,11 @@ internal static class Program
             [FeatureLevel.Level_11_0], out ID3D11Device device, out ID3D11DeviceContext context).CheckError();
         using var ownedDevice = device;
         using var ownedContext = context;
+        if (args.SequenceEqual(["--tracked-texture"]))
+        {
+            TrackedTextureChecks.Run(device, context);
+            return;
+        }
         if (args.FirstOrDefault() == "--monitor-device-removal")
         {
             DeviceRemovalChecks.Run(factory, adapter, device, context, args[1..]);
@@ -55,7 +60,7 @@ internal static class Program
             form.Show();
             nint source = form.Handle;
             int attempt = 0;
-            string? failure = ProjectionRecovery.Run(CancellationToken.None, () => 0, (_, firstPresent) =>
+            var failure = ProjectionRecovery.Run(CancellationToken.None, () => 0, (_, firstPresent) =>
             {
                 attempt++;
                 if (attempt > 1)

@@ -12,6 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="benchmarks/**/*.cs" />
+    <EmbeddedResource Include="assets/TideVault.hlsl" LogicalName="TideVault.hlsl" />
     <InternalsVisibleTo Include="CaptureChecks" />
     <InternalsVisibleTo Include="GestureChecks" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />

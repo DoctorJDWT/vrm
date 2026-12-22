@@ -11,7 +11,8 @@ param(
     [switch]$Windows,
     [switch]$WindowMode,
     [switch]$HybridMode,
-    [switch]$PrepareMonitor
+    [switch]$PrepareMonitor,
+    [switch]$SignIn
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,7 @@ if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
 if (!$PrepareMonitor -and ($WindowMode -or $HybridMode -or $PersistentAdapters) -and !$VerifyRefresh -and !$CenterOnly -and !$IsolatedAdapters) {
     $env:VRM_PREPARE_MONITOR = $PSCommandPath
     $options = @('--persistent-adapters', '--camera', $Camera, '--screen-width', $ScreenWidth.ToString([Globalization.CultureInfo]::InvariantCulture))
+    if ($SignIn) { $options += '--sign-in' }
     if ($HybridMode) { $options += '--hybrid-mode' }
     elseif ($WindowMode) { $options += '--window-mode' }
     elseif ($Desktops) { $options += '--monitor-mode' }
@@ -45,6 +47,8 @@ if (!(Test-Path -LiteralPath $model)) {
 }
 if ((Get-FileHash -LiteralPath $model).Hash -ne $modelHash) { throw 'YuNet model checksum differs from the expected file.' }
 if ($PrepareMonitor) {
+    & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -File (Join-Path $PSScriptRoot 'Setup-VrmPersistentAdapters.ps1') -BuildOnly
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
     & dotnet build (Join-Path $PSScriptRoot 'Vrm.csproj') -c Release
     exit $LASTEXITCODE
 }
@@ -69,6 +73,9 @@ if ($Desktops -or $IsolatedAdapters -or $PersistentAdapters -or $VerifyRefresh -
     }
     & dotnet build (Join-Path $PSScriptRoot "Vrm.csproj") -c Release
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($PersistentAdapters -and !$IsolatedAdapters) {
+        $env:VRM_PREPARE_MONITOR = $PSCommandPath
+    }
     if ($VerifyRefresh) {
         & dotnet build (Join-Path $PSScriptRoot 'benchmarks/desktop/DesktopMotion.csproj') -c Release
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

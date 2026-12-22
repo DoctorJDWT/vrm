@@ -571,8 +571,8 @@ def run(stop_event, screen_width, ready, notice="", *, workspace=None, output=No
             notice = f"The previous workspace layout was restored. {error}"
             continue
         previous = None
-        if request == "restart":
-            return WindowModeChange("restart", workspace, home)
+        if request in ("restart", "recover-display", "resume-workspace"):
+            return WindowModeChange(request, workspace, home)
         if isinstance(request, WindowModeChange):
             if home_slot and request.mode == "hybrid":
                 previous = settings, home

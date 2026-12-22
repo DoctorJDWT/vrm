@@ -1,6 +1,10 @@
 Option Explicit
 
-Dim shell, files, root, env, command, exitCode, logDir, logPath, stream, oldLog
+Dim shell, files, root, env, command, exitCode, logDir, logPath, stream, oldLog, signIn
+signIn = ""
+If WScript.Arguments.Count = 1 Then
+    If WScript.Arguments(0) = "--sign-in" Then signIn = " -SignIn"
+End If
 Set shell = CreateObject("WScript.Shell")
 Set files = CreateObject("Scripting.FileSystemObject")
 root = files.GetParentFolderName(WScript.ScriptFullName)
@@ -29,13 +33,13 @@ env("VRM_LAUNCH_SCRIPT") = files.BuildPath(root, "Start-VrmWebcam.ps1")
 env("VRM_LAUNCH_LOG") = logPath
 command = Quote(env("ComSpec")) & " /d /v:on /s /c " & Quote( _
     Quote("!VRM_LAUNCH_PS!") & " -NoLogo -NoProfile -NonInteractive -File " & _
-    Quote("!VRM_LAUNCH_SCRIPT!") & " -PersistentAdapters >>" & Quote("!VRM_LAUNCH_LOG!") & " 2>&1")
+    Quote("!VRM_LAUNCH_SCRIPT!") & " -PersistentAdapters" & signIn & " >>" & Quote("!VRM_LAUNCH_LOG!") & " 2>&1")
 
 exitCode = shell.Run(command, 0, True)
 Set stream = files.OpenTextFile(logPath, 8)
 stream.WriteLine Now & "  VRM exited with code " & exitCode
 stream.Close
-If exitCode <> 0 Then
+If exitCode <> 0 And signIn = "" Then
     MsgBox "VRM exited with code " & exitCode & "." & vbCrLf & _
         "Session log:" & vbCrLf & logPath, _
         vbExclamation, "VRM"

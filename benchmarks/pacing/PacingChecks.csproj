@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../CenterFramePacing.cs" Link="CenterFramePacing.cs" />
+    <Compile Include="../../TimingHistogram.cs" Link="TimingHistogram.cs" />
   </ItemGroup>
 </Project>

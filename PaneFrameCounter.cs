@@ -15,6 +15,7 @@ internal sealed class PaneFrameCounter : IDisposable
     private readonly double? refresh;
     private TimeSpan? lastTimestamp;
     private int frames;
+    public int TotalPresented { get; private set; }
     private int? displayedRate;
     private bool initialized;
     public ID3D11ShaderResourceView View { get; }
@@ -38,6 +39,7 @@ internal sealed class PaneFrameCounter : IDisposable
         if (timestamp.HasValue && timestamp != lastTimestamp)
         {
             frames++;
+            TotalPresented++;
             lastTimestamp = timestamp;
         }
     }

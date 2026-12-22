@@ -2,11 +2,18 @@ namespace Vrm;
 
 internal sealed class CenterFramePacing
 {
-    private static readonly int[] SideRates = [0, 60, 30, 15];
-    private int tier, previousTier = -1, cooldown, samples, idleSamples;
+    private static readonly int[] SideRates = [0, 60, 30];
+    private int tier, previousTier = -1, cooldown, samples, idleSamples, cappedWindows;
     private double total, reference;
     public int Goal { get; private set; }
     public int SideRate => SideRates[tier];
+
+    public static long SelectionPeriod(int cap, int outputFps, TimeSpan captureInterval, long frequency)
+    {
+        if (cap <= 0 || cap >= outputFps || captureInterval.TotalSeconds * cap >= .999)
+            return 0;
+        return frequency / cap;
+    }
 
     public static double ThrottleableRate(int pane, int priority, double selectedFps, int availableFps, int centerGoal)
     {
@@ -33,7 +40,7 @@ internal sealed class CenterFramePacing
     {
         if (Goal == fps) return;
         Goal = fps;
-        tier = cooldown = samples = idleSamples = 0;
+        tier = cooldown = samples = idleSamples = cappedWindows = 0;
         previousTier = -1;
         total = 0;
     }
@@ -42,11 +49,13 @@ internal sealed class CenterFramePacing
     {
         if (Goal == 0) return;
         // A mostly static Center must not slow an active side app.
-        if (arrivals < Goal * .8)
+        // Capture can be starved well below the target even while the app is moving.
+        // Only a nearly static capture stream is evidence that the pane is idle.
+        if (arrivals <= 2)
         {
             if (++idleSamples >= 2)
             {
-                tier = cooldown = 0;
+                tier = cooldown = cappedWindows = 0;
                 previousTier = -1;
             }
             samples = 0;
@@ -87,9 +96,10 @@ internal sealed class CenterFramePacing
                 break;
             }
         }
-        else if (measured >= Goal - 1 && tier > 0)
+        if (next == tier && tier > 0 && (measured >= Goal - 1 || ++cappedWindows >= 10))
             next--;
         if (next == tier) return;
+        cappedWindows = 0;
         reference = measured;
         previousTier = tier;
         tier = next;

@@ -41,26 +41,19 @@ def show_launch_error(message):
             root.destroy()
 
 
-def first_run():
+def first_run(*, managed=False):
     current = session.displays()
     groups = session.virtual_groups()
-    existing = session.persistent_groups(groups)
-    base = set(groups) - set(existing)
+    existing = session.persistent_groups(groups, session.ALL_SIDE_SLOTS) if managed else session.persistent_groups(groups)
+    owned = session.persistent_groups(groups, (session.PERSISTENT_CENTER_SLOT,)) if managed else ()
+    base = set(owned) or set(groups) - set(existing)
     if len(base) > 1:
         raise RuntimeError("Multiple independent Virtual Display Driver installations are present.")
     expected_sides = len(session.PERSISTENT_SIDE_SLOTS)
     adapters_ready = len(existing) == expected_sides and len(base) == 1
-    output = session.physical_output(current, groups, allow_active_virtual=len(existing) >= 2 and len(base) == 1)
-    # Check the actual model and obtain a camera frame before any change to Windows.
-    console = ROOT / "python/python.exe"
-    try:
-        result = subprocess.run([console, "-E", "-s", "-B", str(session.HERE / "preview.py"), "--probe", "1"],
-                                stdout=sys.stdout, stderr=sys.stderr, timeout=20,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("The webcam did not respond. Reconnect it and retry.") from None
-    if result.returncode:
-        raise RuntimeError("VRM could not read camera 0. Connect a webcam, enable desktop camera access, and close apps using it.")
+    output = session.physical_output(current, groups, allow_active_virtual=managed or len(existing) >= 2 and len(base) == 1, allow_virtual_primary=managed)
+    if managed:
+        return  # The session helper already verified each requested adapter.
     helper = ROOT / "bin/VrmPersistentAdapters.exe"
 
     def side_adapter_status():
@@ -71,7 +64,7 @@ def first_run():
 
     if adapters_ready and side_adapter_status() == 0:
         return
-    recovery.write(output, groups, session.api.EnumDisplaySettings(output, -1), session.api.GetCursorPos())
+    recovery.write(output, groups, session.api.EnumDisplaySettings(output, -1), recovery.desktop_cursor())
     try:
         try:
             process = shell.ShellExecuteEx(fMask=shellcon.SEE_MASK_NOCLOSEPROCESS, lpVerb="runas",
@@ -123,13 +116,13 @@ def main():
                 raise ValueError("The Center FPS floor must be between 1 and the target refresh rate.")
             os.environ["VRM_QUALIFICATION_CENTER_FLOOR"] = sys.argv[4]
         sys.argv[1:] = ["--persistent-adapters", "--verify-refresh"]
-        session.launch(first_run)
+        session.launch(lambda: first_run(managed=True), adapter_session=lambda roles: session.connected_adapters(legacy=False, roles=roles))
         return
-    if sys.argv[1:] not in ([], ["--window-mode"], ["--hybrid-mode"], ["--restore"], ["--recover-pending"]):
+    if sys.argv[1:] not in ([], ["--sign-in"], ["--window-mode"], ["--hybrid-mode"], ["--restore"], ["--recover-pending"]):
         raise ValueError("Unsupported VRM launcher option.")
-    if not sys.argv[1:] or sys.argv[1] in ("--window-mode", "--hybrid-mode"):
+    if not sys.argv[1:] or sys.argv[1] in ("--sign-in", "--window-mode", "--hybrid-mode"):
         sys.argv.append("--persistent-adapters")
-    session.launch(first_run)
+    session.launch(lambda: first_run(managed=True), adapter_session=lambda roles: session.connected_adapters(legacy=False, roles=roles))
 
 
 if __name__ == "__main__":

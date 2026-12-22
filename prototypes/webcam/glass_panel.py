@@ -35,6 +35,7 @@ class Glass(tk.Canvas):
         self.backdrop_tint = None
         self.pending_show = None
         self.reveal_idle = None
+        self.scroll_layout = None
         window.overrideredirect(True)
         window.attributes("-toolwindow", True)
         window.attributes("-topmost", True)
@@ -73,7 +74,7 @@ class Glass(tk.Canvas):
         self.viewport.bind("<Configure>", self.queue_reveal, add="+")
         self.footer.bind("<Configure>", self.queue_reveal, add="+")
         self.bind("<Map>", self.queue_reveal)
-        self.bind("<Destroy>", self.cancel_reveal)
+        self.bind("<Destroy>", self.dispose)
         self.bind("<ButtonPress-1>", self.start_move)
         self.bind("<B1-Motion>", self.move)
         self.bind("<ButtonRelease-1>", self.end_move)
@@ -140,8 +141,16 @@ class Glass(tk.Canvas):
 
     def update_scroll(self, _=None):
         height = self.body.winfo_reqheight()
-        self.viewport.configure(scrollregion=(0, 0, self.viewport.winfo_width(), height))
-        if height > self.viewport.winfo_height():
+        layout = (self.viewport.winfo_width(), height, height > self.viewport.winfo_height())
+        if layout == self.scroll_layout:
+            return
+        previous = self.scroll_layout
+        self.scroll_layout = layout
+        if previous is None or layout[:2] != previous[:2]:
+            self.viewport.configure(scrollregion=(0, 0, layout[0], height))
+        if previous is not None and layout[2] == previous[2]:
+            return
+        if layout[2]:
             self.scrollbar.grid()
         else:
             self.scrollbar.grid_remove()
@@ -240,6 +249,12 @@ class Glass(tk.Canvas):
         if self.reveal_idle is not None:
             self.window.after_cancel(self.reveal_idle)
             self.reveal_idle = None
+
+    def dispose(self, event):
+        if event.widget is self:
+            self.pending_show = None
+            self.cancel_reveal(event)
+            self.set_escape_hotkey(False)
 
     def finish_show(self):
         self.update_idletasks()
@@ -358,7 +373,7 @@ class Glass(tk.Canvas):
                 self.on_move(*position)
 
 
-def show_prompt(parent, title, message, area, owner=0, *, center=None, confirm=None):
+def show_prompt(parent, title, message, area, owner=0, *, center=None, confirm=None, cancel="Cancel", content=None):
     previous_focus = parent.focus_get()
     window = tk.Toplevel(parent)
     window.withdraw()
@@ -376,9 +391,11 @@ def show_prompt(parent, title, message, area, owner=0, *, center=None, confirm=N
         label = ttk.Label(dialog.body, text=message, justify="left")
         dialog.wrap(label)
         label.grid(sticky="ew")
+        if content:
+            content(dialog)
 
         dialog.footer.columnconfigure(0, weight=1)
-        dismiss = ttk.Button(dialog.footer, text="Cancel" if confirm else "OK", command=window.destroy,
+        dismiss = ttk.Button(dialog.footer, text=cancel if confirm else "OK", command=window.destroy,
                              style="TButton" if confirm else "Apply.TButton")
         dismiss.grid(row=0, column=1, sticky="e")
         dismiss.bind("<Return>", lambda _: dismiss.invoke())

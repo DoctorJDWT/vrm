@@ -40,6 +40,20 @@ def describe_setup(fixture):
             "layout_sha256": hashlib.sha256(fixture.read_bytes()).hexdigest(), "settings_sha256": settings}
 
 
+def finish_session(host, stop, result_log, folder, mode):
+    """Retain shutdown evidence and release our handle even if the host stalls."""
+    try:
+        if host.poll() is None:
+            win32event.SetEvent(stop)
+            host.wait(timeout=60)
+    finally:
+        stop.Close()
+        if result_log is not None:
+            projector_log = result_log.with_name(result_log.name.removesuffix("-verification.log") + "-projector.log")
+            if projector_log.is_file():
+                shutil.copyfile(projector_log, folder / f"{mode}-projector.log")
+
+
 def measure(mode, folder, env):
     log = folder / f"{mode}-host.log"
     result_log = None
@@ -104,8 +118,22 @@ def measure(mode, folder, env):
                 return subprocess.call([sys.executable, "-Bu", str(HERE / "verify_zones.py"), "--standard",
                                         "--output-directory", str(folder / "window")],
                                        cwd=ROOT, env=env)
-            deadline = time.monotonic() + 360
+            soak_minutes = int(env.get("VRM_BENCH_SOAK_MINUTES", "0"))
+            deadline = time.monotonic() + (soak_minutes * 60 + 360 if soak_minutes else 360)
+            next_sample = 0
             while time.monotonic() < deadline and host.poll() is None:
+                if soak_minutes and time.monotonic() >= next_sample:
+                    next_sample = time.monotonic() + 10
+                    for child in psutil.Process(host.pid).children(recursive=True):
+                        try:
+                            memory = child.memory_info()
+                            row = {"time": time.time(), "pid": child.pid, "name": child.name(),
+                                   "rss": memory.rss, "private": memory.private, "handles": child.num_handles(),
+                                   "threads": child.num_threads(), "cpu": sum(child.cpu_times()[:2])}
+                            with (folder / "resources.jsonl").open("a", encoding="utf-8") as samples:
+                                samples.write(json.dumps(row) + "\n")
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pass
                 match = re.search(r"Verification exit (\d+)\. Results: (.+)",
                                   log.read_text(encoding="utf-8", errors="replace"))
                 if match:
@@ -116,15 +144,9 @@ def measure(mode, folder, env):
                 time.sleep(1)
             raise RuntimeError(f"Monitor verification did not finish. See {log}")
         finally:
-            if host.poll() is None:
-                win32event.SetEvent(stop)
-                host.wait(timeout=60)
-            stop.Close()
+            finish_session(host, stop, result_log, folder, mode)
             if host.returncode or recovery.PATH.exists() or len(win32api.EnumDisplayMonitors()) != 1:
                 raise RuntimeError(f"Check desktop restoration before another run. See {log}")
-            if result_log is not None:
-                projector_log = result_log.with_name(result_log.name.removesuffix("-verification.log") + "-projector.log")
-                shutil.copyfile(projector_log, folder / f"{mode}-projector.log")
 
 
 def main():
@@ -134,8 +156,12 @@ def main():
     parser.add_argument("--candidate", type=Path, help="Candidate Release Vrm.exe for paired six-monitor trials.")
     parser.add_argument("--pairs", type=int, help="Number of baseline/candidate pairs (default 4).")
     parser.add_argument("--profile-center-selection", action="store_true", help="Log Center selection in the six-monitor workload.")
+    parser.add_argument("--soak-minutes", type=int, choices=range(15, 31), metavar="15..30",
+                        help="Six-display reliability run with six focus-alternating rounds and idle pauses.")
     args = parser.parse_args()
     paired = args.baseline is not None and args.candidate is not None
+    if args.soak_minutes and (paired or args.mode != "six" or args.profile_center_selection):
+        parser.error("Soak uses unprofiled, unpaired six-display mode.")
     if (args.baseline is None) != (args.candidate is None):
         parser.error("Specify both --baseline and --candidate.")
     if paired and args.mode != "six":
@@ -164,12 +190,16 @@ def main():
     folder = ROOT / "bin/measurements" / time.strftime("fps-standard-%Y%m%d-%H%M%S")
     folder.mkdir(parents=True)
     def current_setup():
-        return {**describe_setup(fixture), "profile_center_selection": args.profile_center_selection}
+        return {**describe_setup(fixture), "protocol": "g7-soak-v1" if args.soak_minutes else "g7-fps-v1",
+                "profile_center_selection": args.profile_center_selection,
+                "soak_minutes": args.soak_minutes}
     (folder / "setup.json").write_text(json.dumps(current_setup(), indent=2) + "\n", encoding="utf-8")
     print(folder, flush=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(
         ("VRM_BENCH_", "VRM_QUALIFICATION_", "VRM_PROFILE_"))}
     env["VRM_BENCH_WINDOW_LAYOUT"] = str(fixture)
+    if args.soak_minutes:
+        env["VRM_BENCH_SOAK_MINUTES"] = str(args.soak_minutes)
     if args.profile_center_selection:
         env["VRM_PROFILE_CENTER_SELECTION"] = "1"
     if paired:
@@ -178,7 +208,8 @@ def main():
                          env, measure, current_setup)
     modes = ("six", "window", "monitor") if args.mode == "all" else (args.mode,)
     status = max(measure(mode, folder, env) for mode in modes)
-    subprocess.run([sys.executable, str(HERE / "compare_fps.py"), str(folder)], check=True)
+    if not args.soak_minutes:
+        subprocess.run([sys.executable, str(HERE / "compare_fps.py"), str(folder)], check=True)
     return status
 
 

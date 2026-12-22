@@ -63,12 +63,50 @@ begin
   Result := True;
 end;
 
+procedure CurStepChanged(CurStep: TSetupStep);
+var Code: Integer;
+begin
+  if (CurStep = ssPostInstall) and FileExists(ExpandConstant('{sys}\VrmDisplayAdapterService.exe')) then
+    if not Exec(ExpandConstant('{app}\bin\VrmPersistentAdapters.exe'), 'install-service-owned', '', SW_HIDE,
+                ewWaitUntilTerminated, Code) or (Code <> 0) then
+      RaiseException(Format('Windows could not update the VRM display service (%d).', [Code]));
+end;
+
+procedure RemoveSignInTasks();
+var Scheduler, Folder, Tasks, Task, Actions, Action: Variant;
+    I, ActionCount: Integer;
+    Name, TaskXml: String;
+begin
+  Scheduler := CreateOleObject('Schedule.Service');
+  Scheduler.Connect();
+  Folder := Scheduler.GetFolder('\');
+  Tasks := Folder.GetTasks(0);
+  for I := Tasks.Count downto 1 do begin
+    Task := Tasks.Item(I);
+    Name := Task.Name;
+    if Pos('VRM Workspace - S-1-', Name) = 1 then begin
+      Actions := Task.Definition.Actions;
+      ActionCount := Actions.Count;
+      TaskXml := Task.Xml;
+      if (ActionCount = 1) and (Pos('<Exec>', TaskXml) > 0) then begin
+        Action := Actions.Item(1);
+        if CompareText(Action.Path, ExpandConstant('{app}\python\pythonw.exe')) = 0 then
+          Folder.DeleteTask(Name, 0);
+      end;
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var Code: Integer;
     Link: Variant;
     Shortcut: String;
 begin
   if CurUninstallStep <> usUninstall then exit;
+  RemoveSignInTasks();
+  if not Exec(ExpandConstant('{app}\bin\VrmPersistentAdapters.exe'), 'remove-service', '', SW_HIDE,
+              ewWaitUntilTerminated, Code) or (Code <> 0) then
+    RaiseException(Format('Windows could not remove the VRM display service (%d).', [Code]));
   if not Exec(ExpandConstant('{app}\bin\VrmPersistentAdapters.exe'), 'uninstall', '', SW_HIDE,
               ewWaitUntilTerminated, Code) or (Code <> 0) then
     RaiseException(Format('Windows could not remove the VRM adapters (%d). Repair and retry.', [Code]));

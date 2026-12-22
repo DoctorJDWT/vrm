@@ -7,6 +7,12 @@ static void Expect(int actual, int expected, string scenario)
 }
 
 var pacing = new CenterFramePacing();
+Expect((int)CenterFramePacing.SelectionPeriod(60, 120, TimeSpan.FromSeconds(1d / 60), 12000), 0,
+    "Native 60 Hz capture does not wait for a second clock");
+Expect((int)CenterFramePacing.SelectionPeriod(30, 120, TimeSpan.FromSeconds(1d / 60), 12000), 400,
+    "Contended sides still obey the adaptive budget");
+Expect((int)CenterFramePacing.SelectionPeriod(60, 120, TimeSpan.Zero, 12000), 200,
+    "Unpaced captures still use the selection clock");
 pacing.SetGoal(60); // A 60 Hz side has focus.
 for (int i = 0; i < 3; i++)
     pacing.Sample(55, 60, 80);
@@ -60,6 +66,23 @@ for (int i = 0; i < 3; i++)
     quietSides.Sample(145, 165, 15);
 Expect(quietSides.SideRate, 0, "No trial when even the lowest cap cannot reduce traffic");
 
+var starvedCapture = new CenterFramePacing();
+starvedCapture.SetGoal(120);
+for (int i = 0; i < 3; i++)
+    starvedCapture.Sample(75, 76, 60);
+Expect(starvedCapture.SideRate, 30, "Starved 120 Hz capture still trials a side cap");
+for (int i = 0; i < 3; i++)
+    starvedCapture.Sample(80, 81, 30);
+Expect(starvedCapture.SideRate, 30, "Improved but starved capture retains its cap");
+starvedCapture.Sample(11, 12, 30);
+starvedCapture.Sample(11, 12, 30);
+Expect(starvedCapture.SideRate, 30, "Severe capture starvation is not mistaken for idle");
+for (int sample = 0; sample < 24; sample++)
+{
+    starvedCapture.Sample(75, 80, 30);
+    Expect(starvedCapture.SideRate, 30, "Sustained contention must not force sides below 30");
+}
+
 static int TrialForSixPanes(int priority, int requested, int[] selected)
 {
     int[] native = [165, 60, 60, 60, 60, 60];
@@ -81,3 +104,89 @@ Expect(TrialForSixPanes(1, 165, [155, 55, 0, 0, 0, 0]), 0,
 Expect(TrialForSixPanes(1, 120, [155, 55, 0, 0, 0, 0]), 60,
     "A lower configured Center budget permits an effective trial");
 Console.WriteLine("Center and side focus pacing checks passed.");
+
+static void SampleWindow(CenterFramePacing controller, double fps, double arrivals, double sides)
+{
+    for (int i = 0; i < 3; i++) controller.Sample(fps, arrivals, sides);
+}
+
+var recovery = new CenterFramePacing();
+var steadyGame = new CenterFramePacing();
+steadyGame.SetGoal(120);
+SampleWindow(steadyGame, 90, 92, 60);
+SampleWindow(steadyGame, 95, 96, 30);
+for (int window = 0; window < 11; window++) SampleWindow(steadyGame, 95, 96, 30);
+Expect(steadyGame.SideRate, 60, "A steady sub-goal game cannot lock sides at 30 indefinitely");
+SampleWindow(steadyGame, 90, 92, 60);
+Expect(steadyGame.SideRate, 30, "A harmful probe restores the lower side budget");
+recovery.SetGoal(165);
+SampleWindow(recovery, 145, 165, 60);
+Expect(recovery.SideRate, 30, "Trial skips ineffective 60 FPS tier");
+SampleWindow(recovery, 165, 165, 30);
+Expect(recovery.SideRate, 30, "Successful tightening is retained");
+SampleWindow(recovery, 165, 165, 30);
+Expect(recovery.SideRate, 30, "Successful trial has one cooldown window");
+SampleWindow(recovery, 165, 165, 30);
+Expect(recovery.SideRate, 60, "Recovered priority trials a less restrictive tier");
+SampleWindow(recovery, 145, 165, 60);
+Expect(recovery.SideRate, 30, "Harmful relaxation restores the prior tier");
+for (int i = 0; i < 4; i++)
+{
+    SampleWindow(recovery, 165, 165, 30);
+    Expect(recovery.SideRate, 30, "Failed trial has four cooldown windows");
+}
+recovery.Sample(0, 0, 60);
+Expect(recovery.SideRate, 30, "One idle sample does not release the cap");
+recovery.Sample(0, 0, 60);
+Expect(recovery.SideRate, 0, "Two idle samples release the cap");
+recovery.Sample(145, 165, 60);
+recovery.Sample(145, 165, 60);
+Expect(recovery.SideRate, 0, "Idle reset discards the partial averaging window");
+recovery.Sample(145, 165, 60);
+Expect(recovery.SideRate, 30, "Active workload can trial again after idle reset");
+recovery.SetGoal(120);
+Expect(recovery.SideRate, 0, "New goal clears an outstanding trial");
+SampleWindow(recovery, 120, 120, 60);
+Expect(recovery.SideRate, 0, "Old trial does not leak into a new goal");
+recovery.SetGoal(0);
+SampleWindow(recovery, 0, 165, 165);
+Expect(recovery.SideRate, 0, "Disabled pacing does not start trials");
+Console.WriteLine("Pacing rollback, cooldown, idle and goal-reset checks passed.");
+
+static void Check(bool condition, string scenario)
+{
+    if (!condition) throw new InvalidOperationException(scenario);
+}
+
+var histogram = new TimingHistogram();
+Check(histogram.Percentile(.5) == 0, "Empty histogram returns zero");
+foreach (double invalid in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity, -1d })
+    histogram.Add(invalid);
+Check(histogram.Count == 0 && histogram.Maximum == 0, "Invalid durations are ignored");
+foreach (double invalid in new[] { double.NaN, double.PositiveInfinity, -.01, 1.01 })
+{
+    bool rejected = false;
+    try { histogram.Percentile(invalid); }
+    catch (ArgumentOutOfRangeException) { rejected = true; }
+    Check(rejected, "Invalid percentile must be rejected");
+}
+
+double[] durations = [0, .0001, .001, .00101, .01, .1, 1, 8.33, 16.67, 100, 1000];
+foreach (double duration in durations) histogram.Add(duration, duration + 1);
+Check(histogram.Count == durations.Length, "All finite nonnegative samples are counted");
+Check(histogram.Maximum == 1000 && histogram.WorstTime == 1001, "Maximum retains its sample time");
+for (int i = 0; i < durations.Length; i++)
+{
+    double estimate = histogram.Percentile((i + .5) / durations.Length);
+    Check(estimate >= durations[i] * (1 - 1e-12) &&
+        estimate <= Math.Max(.001, durations[i] * 1.01) * (1 + 1e-12),
+        "Percentile is an upper bound within one percent or the microsecond floor");
+}
+Check(histogram.Percentile(1) == histogram.Maximum, "100th percentile returns maximum");
+var nonzero = new TimingHistogram();
+nonzero.Add(100);
+Check(nonzero.Percentile(0) == 100, "Zero percentile selects the first occupied bucket");
+nonzero.Add(double.MaxValue, 42);
+Check(nonzero.Percentile(1) == double.MaxValue && nonzero.WorstTime == 42,
+    "Saturated bucket preserves extreme finite values without overflow");
+Console.WriteLine("Timing histogram deterministic checks passed.");

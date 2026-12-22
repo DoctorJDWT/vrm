@@ -7,7 +7,7 @@ using Vortice.Mathematics;
 namespace Vrm;
 
 // Only enabled for DesktopMotion benchmarks. Read two source pixels asynchronously.
-internal sealed class MotionProbe(ID3D11Device device) : IDisposable
+internal sealed class MotionProbe(ID3D11Device device, List<(int Id, long Submit)>? markerTrace) : IDisposable
 {
     private readonly ID3D11Texture2D[] ring = Enumerable.Range(0, 4)
         .Select(_ => device.CreateTexture2D(new Texture2DDescription
@@ -29,6 +29,7 @@ internal sealed class MotionProbe(ID3D11Device device) : IDisposable
     public int FirstChangedId { get; private set; } = -1;
     public int LastChangedId => count == 0 ? -1 : lastId;
     private double longestGap;
+    private long gapStart, gapEnd;
 
     public void Presented(ID3D11DeviceContext context, ID3D11Texture2D center, long submit, TimeSpan? captureTime)
     {
@@ -48,13 +49,20 @@ internal sealed class MotionProbe(ID3D11Device device) : IDisposable
                 }
                 else if (id != lastId)
                 {
+                    if (markerTrace is { Count: < 32768 }) markerTrace.Add((id, times[slot]));
                     if (count == 0) FirstChangedId = id;
                     count++;
                     if (ages[slot] >= 0) uniqueAges.Add(ages[slot]);
                     if (lastId >= 0)
                     {
                         missing += (id - lastId - 1) & 0xffff;
-                        longestGap = Math.Max(longestGap, Stopwatch.GetElapsedTime(lastChange, times[slot]).TotalMilliseconds);
+                        double gap = Stopwatch.GetElapsedTime(lastChange, times[slot]).TotalMilliseconds;
+                        if (gap > longestGap)
+                        {
+                            longestGap = gap;
+                            gapStart = lastChange;
+                            gapEnd = times[slot];
+                        }
                     }
                     lastId = id;
                     lastChange = times[slot];
@@ -76,6 +84,8 @@ internal sealed class MotionProbe(ID3D11Device device) : IDisposable
             uniqueAges.Sort();
             double p95 = uniqueAges.Count > 0 ? uniqueAges[(int)Math.Ceiling(.95 * uniqueAges.Count) - 1] : double.NaN;
             Console.WriteLine($"Motion verification: {count / seconds:F1} unique IDs/s, {missing} skipped IDs, longest gap {longestGap:F2} ms, {busy} readback misses, capture-to-submit p95 {p95:F2} ms, window {seconds:F4} s.");
+            if (longestGap >= 30)
+                Console.WriteLine($"Center projector gap QPC: {gapStart},{gapEnd}.");
         }
         uniqueAges.Clear();
         FirstChangedId = -1;

@@ -22,6 +22,11 @@ internal static class PointerChecks
         if (ProjectedWindows.PixelAt(bounds, Vector2.One) != new Point(bounds.Right - 1, bounds.Bottom - 1))
             throw new InvalidOperationException("The UV edge escaped the source rectangle");
 
+        var scaled = new PaneLayout(screen, new Rectangle(10, 20, 4, 3), new Rectangle(-1600, -400, 8, 6));
+        if (scaled.SourcePoint(new Point(10, 20)) != new Point(-1599, -399) ||
+            scaled.SourcePoint(new Point(13, 22)) != new Point(-1593, -395))
+            throw new InvalidOperationException("Scaled pane input did not map to the sampled pixel centers");
+
         SetPane(pose, 0, -1, 0, 1, 1);
         SetPane(pose, 1, 0, 1, 1, 2);
         var layouts = new[] {

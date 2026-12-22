@@ -10,12 +10,12 @@
 #include <wchar.h>
 #include <string.h>
 
-enum { N = 6 };
+enum { N = 9 };
 static struct {
     BOOL present[N], foreign[N];
     ULONG status[N], problem[N];
     int opened, registered, bound, removed[N], removalCount, staged, loaded;
-    int failBinding, failRegister, rebootSlot, failRemove, failStage;
+    int failBinding, failRegister, rebootSlot, failRemove, failStage, disableFailures;
 } env;
 
 static BOOL failure(DWORD code) { SetLastError(code); return FALSE; }
@@ -70,6 +70,15 @@ static BOOL fakeStage(PCWSTR path) {
     env.staged++;
     return !env.failStage || failure(ERROR_FILE_NOT_FOUND);
 }
+static CONFIGRET fakeSetEnabled(int i, BOOL enabled) {
+    if (!enabled && env.disableFailures > 0) {
+        env.disableFailures--;
+        return CR_FAILURE;
+    }
+    env.status[i] = enabled ? DN_STARTED : DN_HAS_PROBLEM;
+    env.problem[i] = enabled ? 0 : CM_PROB_DISABLED;
+    return CR_SUCCESS;
+}
 #define SetupCopyOEMInfW(path, ...) fakeStage(path)
 #define LoadLibraryExW(...) (env.loaded++, (HMODULE)1)
 #define GetProcAddress(...) ((FARPROC)fakeInstall)
@@ -82,6 +91,8 @@ static BOOL fakeStage(PCWSTR path) {
 #define SetupDiSetDeviceRegistryPropertyW(...) TRUE
 #define SetupDiCallClassInstaller(action,set,data) fakeClass(action,(data)->DevInst)
 #define CM_Get_DevNode_Status(stat,prob,i,flags) (*(stat)=env.status[i],*(prob)=env.problem[i],CR_SUCCESS)
+#define CM_Enable_DevNode(i, flags) fakeSetEnabled(i, TRUE)
+#define CM_Disable_DevNode(i, flags) (assert((flags) == CM_DISABLE_PERSIST), fakeSetEnabled(i, FALSE))
 #define main productionMain
 #include "PersistentAdapters.c"
 #undef main
@@ -103,6 +114,13 @@ int main(void) {
     assert(run("install") == 0);
     assert(env.opened == sides && !env.registered && !env.bound);
     env.loaded = 0;
+    assert(run("verify-sides") == 0);
+    assert(run("disconnect") == 0);
+    for (int i = 0; i < 6; i++) assert(env.present[i] && env.problem[i] == CM_PROB_DISABLED);
+    assert(changeAdapterState(TRUE, FALSE, maintenanceSlots) == 0);
+    env.disableFailures = 1;
+    assert(changeAdapterState(FALSE, FALSE, 1) == 0 && env.problem[0] == CM_PROB_DISABLED);
+    assert(changeAdapterState(TRUE, FALSE, 1) == 0);
     assert(run("verify-sides") == 0);
     env.status[1] = DN_HAS_PROBLEM;
     env.problem[1] = CM_PROB_FAILED_INSTALL;
@@ -140,6 +158,11 @@ int main(void) {
     reset();
     env.failStage = TRUE;
     assert(run("provision-center") == ERROR_FILE_NOT_FOUND && !env.opened && !env.registered);
+    reset();
+    unsigned selected = (1 << 2) | (1 << 8);
+    char *install[] = {"helper", "provision-center"};
+    assert(manageAdapters(2, install, FALSE, FALSE, FALSE, selected) == 0);
+    assert(env.registered == selected && env.bound == selected && env.opened == selected);
     puts("Native provisioning, read-only health, retry and rollback assertions passed.");
     return 0;
 }

@@ -1,7 +1,92 @@
 """Settings controls and pages shared by the VRM workspace modes."""
+import tkinter as tk
 from tkinter import ttk
+from math import isfinite
 
 import monitor_settings as ms
+
+
+def manual_viewer_eye(distance, offset, height):
+    values = tuple(map(float, (distance, offset, height)))
+    if not all(isfinite(value) for value in values):
+        raise ValueError("Enter finite measurements in centimeters.")
+    distance, offset, height = values
+    if not 20 <= distance <= 1500 or abs(offset) > 1500 or abs(height) > 1500:
+        raise ValueError("Distance must be 20–1500 cm; offsets must be within ±1500 cm.")
+    return [offset / 100, -height / 100, distance / 100]
+
+
+def build_manual_viewer(section, widgets, settings, align, resume):
+    from workspace_styles import BG, ACCENT, TEXT, MUTED
+
+    center = settings["Center"]
+    eye = center.get("static_eye") if center.get("manual_eye") else None
+    initial = (eye[2]*100, eye[0]*100, -eye[1]*100) if eye else (83, 0, 0)
+    fields = [tk.StringVar(section, value=f"{value:g}") for value in initial]
+    canvas = tk.Canvas(section, height=widgets.panel.px(156), bg=BG, highlightthickness=0)
+    canvas.grid(sticky="ew", pady=(0, widgets.gap))
+
+    def draw(*_):
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 20:
+            return
+        try:
+            x, y, distance = manual_viewer_eye(*(field.get() for field in fields))
+        except ValueError:
+            x, y, distance = 0, 0, .83
+        for index, title in enumerate(("TOP VIEW", "SIDE VIEW")):
+            left = index * width / 2
+            middle = left + width / 4
+            span = width / 4
+            canvas.create_text(middle, 12, text=title, fill=MUTED, font=("Segoe UI", 8))
+            if index == 0:
+                screen_y = height * .25
+                canvas.create_rectangle(middle-span*.7, screen_y-4, middle+span*.7, screen_y+4, outline=TEXT, width=2)
+                eye_x = middle + span*.72*x/max(distance, abs(x), .2)
+                eye_y = height*(.58 + .19*distance/(distance+1))
+                canvas.create_line(middle, screen_y, eye_x, eye_y, fill=ACCENT, dash=(3, 3))
+            else:
+                screen_x = left + span*.34
+                screen_y = height*.5
+                canvas.create_rectangle(screen_x-3, screen_y-24, screen_x+3, screen_y+24, outline=TEXT, width=2)
+                eye_x = left + span*(1.1+.55*distance/(distance+1))
+                eye_y = screen_y + height*.27*y/max(distance, abs(y), .2)
+                canvas.create_line(screen_x, screen_y, eye_x, eye_y, fill=ACCENT, dash=(3, 3))
+            canvas.create_oval(eye_x-7, eye_y-7, eye_x+7, eye_y+7, outline=ACCENT, width=2)
+            canvas.create_arc(eye_x-14, eye_y+7, eye_x+14, eye_y+30, start=0, extent=180, style="arc", outline=ACCENT, width=2)
+            canvas.create_text(middle, height-10, text="Offset / distance" if index == 0 else "Eye height / distance", fill=MUTED, font=("Segoe UI", 8))
+
+    canvas.bind("<Configure>", draw)
+    for field in fields:
+        field.trace_add("write", draw)
+    for label, field in zip(("Viewing distance (cm)", "Left − / right + (cm)", "Below − / above + TV center (cm)"), fields):
+        row = ttk.Frame(section)
+        row.grid(sticky="ew", pady=(0, widgets.gap))
+        row.columnconfigure(0, weight=1)
+        ttk.Label(row, text=label).grid(row=0, column=0, sticky="w")
+        ttk.Entry(row, textvariable=field, width=9).grid(row=0, column=1, sticky="e")
+    status = tk.StringVar(section, value="Manual alignment active" if eye else "Camera / captured aim")
+    ttk.Label(section, textvariable=status, style="Status.TLabel").grid(sticky="w", pady=(0, widgets.gap))
+
+    def apply():
+        try:
+            align(manual_viewer_eye(*(field.get() for field in fields)))
+        except (ValueError, OSError) as error:
+            widgets.panel.prompt("Manual viewer position", str(error))
+            return
+        status.set("Manual alignment active")
+
+    def use_camera():
+        try:
+            resume()
+        except (ValueError, OSError) as error:
+            widgets.panel.prompt("Camera tracking", str(error))
+            return
+        status.set("Camera tracking active")
+
+    widgets.action_row(section, (("Align monitors", apply), ("Use camera tracking", use_camera)))
+    widgets.hint(section, "Measure from the active TV image center, not the floor. Manual alignment aims each monitor independently; camera input is not needed for alignment.")
 
 
 class SettingsWidgets:
@@ -35,9 +120,14 @@ class SettingsWidgets:
             row.columnconfigure(column, weight=1)
             button.grid(row=0, column=column, sticky="ew", padx=(self.gap if column else 0, 0))
         required_width = sum(button.winfo_reqwidth() for button in buttons) + self.gap * (len(buttons) - 1)
+        was_stacked = False
 
         def reflow(event):
+            nonlocal was_stacked
             stacked = event.width < required_width
+            if stacked == was_stacked:
+                return
+            was_stacked = stacked
             for index, button in enumerate(buttons):
                 if stacked:
                     button.grid_configure(row=index, column=0, columnspan=len(buttons),
@@ -58,6 +148,7 @@ def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, 
     gap = widgets.gap
     panel = widgets.panel
     tiles = []
+    layout_columns = None
 
     def highlight_layout():
         current = current_layout()
@@ -94,6 +185,8 @@ def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, 
             update_layouts([*layouts[:index], {"name": name.strip(), "panes": layout}, *layouts[index + 1:]], index)
 
     def draw_layouts():
+        nonlocal layout_columns
+        layout_columns = None
         for tile in tiles:
             tile.master.destroy()
         tiles.clear()
@@ -117,9 +210,13 @@ def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, 
         highlight_layout()
 
     def reflow_layouts(width):
+        nonlocal layout_columns
         if tiles:
             tile_width = max(tile.master.winfo_reqwidth() for tile in tiles)
             columns = max(1, min(3, width // (tile_width + gap)))
+            if columns == layout_columns:
+                return
+            layout_columns = columns
             for index, tile in enumerate(tiles):
                 row, column = divmod(index, columns)
                 tile.master.grid(row=row, column=column, sticky="nsew", padx=(0, gap), pady=(0, gap))
@@ -148,7 +245,7 @@ def build_tutorial(section, widgets, tutorial, *, window_mode, hybrid_home, sing
 
     try_layout = section(tutorial, "2. Preview a new layout")
     surface = "zone" if window_mode else "monitor"
-    widgets.hint(try_layout, f"In the layout editor, drag a {surface} to move it or drag a corner to resize it. "
+    widgets.hint(try_layout, f"In the layout editor, drag a {surface} to move it and set its screen diagonal under Placement to resize it. "
                      "Try Curvature under Placement. Select Apply layout to keep your changes or Cancel to discard them.")
     widgets.action(try_layout, f"Edit {surface} layout", adjust)
 
@@ -168,6 +265,6 @@ def build_tutorial(section, widgets, tutorial, *, window_mode, hybrid_home, sing
     widgets.hint(explore, "Pick a workspace background in Appearance. " + (
         "In Tracking & input, turn on Enable hand gestures and choose Calibrate pointing to try hand controls."
         if window_mode else
-        "In Displays & performance, turn on Show FPS overlay to see how often each monitor updates."
+        "In Advanced, turn on Show FPS overlay to see how often each monitor updates."
     ))
     widgets.hint(explore, "Use Close workspace in the VRM tray menu, or press Ctrl+Alt+F12, to return to your physical desktop.")

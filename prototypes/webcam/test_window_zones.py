@@ -136,7 +136,7 @@ class WindowZoneTests(unittest.TestCase):
         order = []
         with tempfile.TemporaryDirectory() as folder, patch.object(ms, "PATH", Path(folder)/"monitors.json"), \
              patch.object(session.sys, "argv", ["host", "--persistent-adapters"]), \
-             patch.object(session.recovery, "restore"), patch.object(session, "session",
+             patch.object(session.recovery, "restore"), patch.object(session.recovery, "isolate_physical_displays"), patch.object(session, "session",
                  side_effect=lambda ready: (order.append("monitor"), ready()) and "window"), \
              patch.object(wz, "run", side_effect=lambda stop, width, ready, notice: (order.append("window"), ready()) and None), \
              patch.object(session.win32event, "CreateMutex", return_value=Mock()), \
@@ -152,7 +152,7 @@ class WindowZoneTests(unittest.TestCase):
         for mode in ("monitor", "window", "hybrid"):
             with self.subTest(mode=mode), \
                  patch.object(session.sys, "argv", ["host", f"--{mode}-mode"]), \
-                 patch.object(session.recovery, "restore"), \
+                 patch.object(session.recovery, "restore"), patch.object(session.recovery, "isolate_physical_displays"), \
                  patch.object(session, "session") as monitor, patch.object(wz, "run") as window, \
                  patch.object(session.win32event, "CreateMutex", return_value=Mock()), \
                  patch.object(session.win32event, "CreateEvent", return_value=Mock()), \
@@ -168,3 +168,64 @@ class WindowZoneTests(unittest.TestCase):
                     self.assertIs(run.call_args.kwargs["workspace"], workspace)
                 if mode == "hybrid":
                     self.assertEqual(run.call_args.kwargs["home"], "Left")
+
+    def test_display_recovery_retries_are_bounded_and_keep_hybrid_placements(self):
+        workspace, preflight = Mock(), Mock()
+        request = wz.WindowModeChange("recover-display", workspace, "Left")
+        with patch.object(session.sys, "argv", ["host", "--hybrid-mode"]), \
+             patch.object(session.recovery, "restore"), patch.object(session.recovery, "isolate_physical_displays"), \
+             patch.object(session, "session", side_effect=[request] * 4 + [None]) as run, \
+             patch.object(session.win32event, "CreateMutex", return_value=Mock()), \
+             patch.object(session.win32event, "CreateEvent", return_value=Mock()), \
+             patch.object(session.win32event, "WaitForSingleObject",
+                              side_effect=[0] + [session.win32event.WAIT_TIMEOUT] * 7) as wait, \
+             patch.object(session.win32event, "ReleaseMutex"), patch.object(session.win32event, "ResetEvent"):
+            session.launch(first_run=preflight)
+        self.assertGreater(wait.call_args.args[1], 50000)
+        self.assertEqual(run.call_count, 5)
+        self.assertIs(run.call_args.kwargs["workspace"], workspace)
+        self.assertEqual(run.call_args.kwargs["home"], "Left")
+        preflight.assert_called_once_with()
+
+    def test_each_wake_reopens_managed_adapters_in_the_same_mode(self):
+        from contextlib import contextmanager, nullcontext
+        workspace = Mock()
+        request = wz.WindowModeChange("resume-workspace", workspace, "Left")
+        lifetimes = []
+
+        @contextmanager
+        def adapters(roles):
+            lifetimes.append(("open", roles))
+            try:
+                yield
+            finally:
+                lifetimes.append(("close", roles))
+
+        with patch.object(session.sys, "argv", ["host", "--hybrid-mode"]), \
+             patch.object(session.recovery, "session_guard", return_value=nullcontext(object())), \
+             patch.object(session.win32event, "WaitForSingleObject", return_value=session.win32event.WAIT_TIMEOUT), \
+             patch("windows_startup.migrate_legacy"), \
+             patch.object(session, "session", side_effect=[request, request, None]) as run:
+            session.launch(adapter_session=adapters)
+        self.assertEqual(lifetimes, [("open", ("Center",)), ("close", ("Center",))] * 3)
+        self.assertIs(run.call_args.kwargs["workspace"], workspace)
+        self.assertEqual(run.call_args.kwargs["home"], "Left")
+
+    def test_rebuild_retries_declined_modes_without_replacing_saved_layout(self):
+        from contextlib import nullcontext
+        failure = session.recovery.DisplayTransitionError('Windows declined display mode')
+        for failures in (1, 5):
+            with self.subTest(failures=failures), patch.object(session.sys, 'argv', ['host', '--monitor-mode']), \
+                 patch.object(session.recovery, 'session_guard', return_value=nullcontext(object())), \
+                 patch.object(session.recovery, 'restore') as restore, patch.object(ms, 'save') as save, \
+                 patch.object(ms, 'load', return_value=ms.defaults()), patch('windows_startup.migrate_legacy'), \
+                 patch.object(session.win32event, 'WaitForSingleObject', return_value=session.win32event.WAIT_TIMEOUT), \
+                 patch.object(session, 'session', side_effect=['recover-display'] + [failure] * failures + [None]) as run:
+                if failures == 5:
+                    with self.assertRaises(session.recovery.DisplayTransitionError):
+                        session.launch(adapter_session=lambda roles: nullcontext())
+                else:
+                    session.launch(adapter_session=lambda roles: nullcontext())
+                self.assertEqual(restore.call_count, min(failures, 4))
+                self.assertEqual(run.call_args.kwargs['roles'], run.call_args_list[0].kwargs['roles'])
+                save.assert_not_called()

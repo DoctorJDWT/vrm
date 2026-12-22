@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -31,6 +32,7 @@ def show_benchmark(process, display):
     deadline = time.monotonic() + 5
     last_point = None
     last_focus = None
+    last_display = None
     while time.monotonic() < deadline:
         owned = []
         def collect(hwnd, _):
@@ -55,7 +57,26 @@ def show_benchmark(process, display):
             point = win32gui.ClientToScreen(hwnd, (16, 16))
             last_point = point
             monitor = win32api.MonitorFromPoint(point, win32con.MONITOR_DEFAULTTONULL)
-            if (monitor and win32api.GetMonitorInfo(monitor)["Device"] == display and
+            last_display = win32api.GetMonitorInfo(monitor)["Device"] if monitor else None
+            misplaced = False
+            if os.environ.get("VRM_BENCH_SIX_STANDARD") == "1":
+                # Marker coordinates assume the exact requested client origin,
+                # not merely membership of the requested monitor.
+                for target, _, _ in win32api.EnumDisplayMonitors():
+                    info = win32api.GetMonitorInfo(target)
+                    if info["Device"] == display:
+                        x, y, right, bottom = info["Monitor"]
+                        fullscreen = win32gui.GetClientRect(hwnd)[2:] == (right - x, bottom - y)
+                        offset = 0 if fullscreen else 100
+                        expected = (x + offset, y + offset)
+                        misplaced = win32gui.ClientToScreen(hwnd, (0, 0)) != expected
+                        if misplaced:
+                            win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, *expected,
+                                                  0, 0, win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+                        break
+            if misplaced:
+                continue
+            if (last_display == display and
                     win32gui.GetAncestor(win32gui.WindowFromPoint(point), win32con.GA_ROOT) == hwnd):
                 if win32gui.GetForegroundWindow() == hwnd:
                     return
@@ -68,7 +89,8 @@ def show_benchmark(process, display):
                     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
         time.sleep(.1)
     raise RuntimeError(f"Benchmark frame marker on {display} is not visible at {last_point} "
-                       f"(foreground HWND {win32gui.GetForegroundWindow()}, last activation error {last_focus}).")
+                       f"(point on {last_display}, foreground HWND {win32gui.GetForegroundWindow()}, "
+                       f"last activation error {last_focus}).")
 
 
 def rate_summary(values):
@@ -155,12 +177,12 @@ def score_center_floor(rows, complete_coverage, floor):
 def measure(log, seconds, center, output, sides, focus_side, monitor, compare_desktops=False, pane_points=None,
             source_only=False, target_hz=165, center_floor_fps=None):
     processes = {}
-    temp = tempfile.TemporaryDirectory()
-    folder = Path(temp.name)
+    folder = Path(tempfile.mkdtemp(prefix="vrm-measure-"))
     pointer = win32api.GetCursorPos()
     old_focus = win32gui.GetForegroundWindow()
     side_labels = [f"Side {i+1}" for i in range(len(sides))]
     coverage_errors = []
+    marker_errors = []
     observer_warmup = 5 if os.environ.get("VRM_BENCH_OBSERVER_WARMUP") == "1" else 0
     profile_center = os.environ.get("VRM_PROFILE_CENTER_SELECTION") == "1"
 
@@ -178,7 +200,8 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
     def read(process, timeout):
         output_text = collect(process, timeout, monitor, processes[process])
         if process.returncode:
-            raise RuntimeError(output_text[-800:])
+            raise RuntimeError(f"Measurement process {process.pid} exited with code {process.returncode}. "
+                               f"{output_text[-800:].strip()}")
         return output_text
 
     def source_rates(producer, role, timeout):
@@ -206,6 +229,9 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
             raise RuntimeError(f"{role} source measurements unavailable.")
         if role == "Center" and (profile_center or center_floor_fps is not None):
             print("Center producer intervals:", *samples, sep="\n", flush=True)
+            for line in lines:
+                if line.startswith("Center producer stall QPC:"):
+                    print(line, flush=True)
         if role == "Center" and profile_center:
             for line in lines:
                 if re.fullmatch(r"Center source QPC: \d+(,\d+)*", line):
@@ -218,9 +244,9 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
         if not rows:
             raise RuntimeError(f"{label} observer returned no complete intervals.")
         complete = len(rows) == len(lines) - 2 and covered_seconds(lines[1:-1]) >= seconds - 4
-        if os.environ.get("VRM_BENCH_PAIRED_ROUND") == "1" and (
-                not complete or any(not r[2] or r[4] or r[5] for r in rows)):
-            print(f"Paired comparison lacks complete readable markers: {label}.", flush=True)
+        if not complete or any(not r[2] or r[4] or r[5] for r in rows):
+            marker_errors.append(label)
+            print(f"Measurement lacks complete readable markers: {label}.", flush=True)
         if not complete or any(not r[2] or r[3] or r[4] or r[5] for r in rows):
             coverage_errors.append(f"{label} observer has incomplete coverage: {len(rows)} intervals, "
                                f"{sum(r[3] for r in rows):g} accumulated, {sum(r[4] for r in rows):g} unread, "
@@ -302,6 +328,9 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
         if center_floor_fps is not None:
             output_intervals = [line for line in observed.splitlines() if line.startswith("Output observation:")]
             print("Scored Center output intervals:", *output_intervals[1:-1], sep="\n", flush=True)
+            for line in observed.splitlines():
+                if " desktop gap QPC: " in line or line.startswith("Output gap frames:"):
+                    print(line, flush=True)
         skipped = sum(int(row[1]) for row in inner)
         observer_skips = sum(int(row[1]) for row in outer)
         projector_misses = sum(int(row[3]) for row in inner)
@@ -332,7 +361,7 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
             print(f"Center {center_floor_fps} FPS floor: {floor} across {len(outer)} complete output intervals.", flush=True)
             if floor == "inconclusive":
                 raise RuntimeError("Incomplete Center observations for the requested FPS floor.")
-            return floor == "met"
+            return floor == "met" and not marker_errors
         if coverage_errors:
             raise RuntimeError(" ".join(coverage_errors))
         if projector_misses:
@@ -344,9 +373,20 @@ def measure(log, seconds, center, output, sides, focus_side, monitor, compare_de
                 process.terminate()
             process.wait()
         try:
-            temp.cleanup()
+            evidence = log.parent / (log.stem + "-children")
+            evidence.mkdir(exist_ok=True)
+            destination = Path(tempfile.mkdtemp(prefix="round-", dir=evidence))
+            for child_log in folder.iterdir():
+                if child_log.is_file():
+                    shutil.copy2(child_log, destination / child_log.name)
+            print(f"Raw measurement logs: {destination}", flush=True)
         except OSError as exc:
-            print(f"Could not remove temporary benchmark logs at {folder}: {exc}", flush=True)
+            print(f"Could not preserve raw logs; retained at {folder}: {exc}", flush=True)
+        else:
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                print(f"Could not remove temporary benchmark logs at {folder}: {exc}", flush=True)
         try:
             win32api.SetCursorPos(pointer)
         except OSError as exc:
@@ -378,6 +418,11 @@ def main():
     parser.add_argument("--compare-desktops", action="store_true",
         help="Also observe the virtual desktop and compare update times for the same frame IDs.")
     args = parser.parse_args()
+    soak_minutes = int(os.environ.get("VRM_BENCH_SOAK_MINUTES", "0"))
+    if soak_minutes:
+        if not six_standard or paired or not 15 <= soak_minutes <= 30:
+            parser.error("Soak requires unpaired six-display mode and 15..30 minutes.")
+        args.seconds, args.rounds = soak_minutes * 10, 6
     if args.source_only and args.compare_desktops:
         parser.error("--source-only cannot compare desktop output timestamps.")
     if args.center_floor_fps is not None and (args.source_only or args.center_floor_fps < 1):
@@ -417,12 +462,13 @@ def main():
         groups = desktop_session.virtual_groups()
         owners = {display: group for group, displays in groups.items() for display in displays}
         devices = [args.center, *args.sides]
-        expected = [(3840, 2160, 165), (1080, 1920, 60), (1080, 1080, 60), (1920, 1080, 60),
-                    (1080, 1080, 60), (1920, 1080, 60), (3840, 2160, 165)]
-        actual = [win32api.EnumDisplaySettings(d, -1) for _, d in modes]
-        if ([(m.PelsWidth, m.PelsHeight, m.DisplayFrequency) for m in actual] != expected or
-                len({owners.get(d) for d in devices if d in owners}) != 6):
-            raise RuntimeError("Six-monitor standard requires the reference modes and six distinct source adapters.")
+        expected = [(3840, 2160, args.target_hz), (1080, 1920, 60), (1080, 1080, 60), (1920, 1080, 60),
+                    (1080, 1080, 60), (1920, 1080, 60), (3840, 2160, args.target_hz)]
+        actual = [(m.PelsWidth, m.PelsHeight, m.DisplayFrequency)
+                  for m in (win32api.EnumDisplaySettings(d, -1) for _, d in modes)]
+        if actual != expected or len({owners.get(d) for d in devices if d in owners}) != 6:
+            raise RuntimeError("Six-monitor standard requires six distinct source adapters and the configured modes. "
+                               f"Expected {expected}, observed {actual}.")
         layout = json.loads(os.environ["VRM_START_LAYOUT"])
         bridge = LayoutPreview(os.environ["VRM_BENCH_POSE_CHANNEL"])
         try:
@@ -438,6 +484,13 @@ def main():
     for index in range(args.rounds):
         sides = args.sides if args.focus != "cycle" or args.pane_points or index % 3 else []
         focus_side = bool(sides and (args.focus == "side" or (args.focus == "cycle" and index % 3 == 2)))
+        if soak_minutes:
+            focus_side = bool(index % 2)
+            if index:
+                print("Idle pause: 10 seconds with benchmark producers closed.", flush=True)
+                for _ in range(10):
+                    check_projector(monitor)
+                    time.sleep(1)
         print(f"Round {index+1}: {len(sides)} moving side windows, "
               f"{'side' if focus_side else 'center'} app foreground.", flush=True)
         try:

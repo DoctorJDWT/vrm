@@ -42,11 +42,11 @@ def run_test_session(directory, interrupted):
         def replace(owner, name, **kwargs):
             return stack.enter_context(patch.object(owner, name, **kwargs))
 
-        replace(session, "launch", side_effect=lambda _setup: launch())
+        replace(session, "launch", side_effect=lambda _setup, *, adapter_session: launch())
         replace(recovery, "MUTEX", new=f"Local\\VRMQualificationTest-{os.getpid()}")
         replace(recovery, "STOP", new=recovery.MUTEX + "-stop")
         replace(recovery, "write")
-        replace(recovery, "restore", side_effect=lambda _, windows=None:
+        replace(recovery, "restore", side_effect=lambda _, windows=None, **kwargs:
                 (directory / "restored").touch() if windows is not None else None)
         replace(session, "virtual_groups", return_value=hosts)
         replace(session, "persistent_groups", return_value=["left", "right"])
