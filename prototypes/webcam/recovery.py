@@ -52,6 +52,14 @@ DRIVER_SETTINGS = Path("C:/VirtualDisplayDriver/vdd_settings.xml")
 MONITOR_COUNT = re.compile(rb"<monitors>\s*<count>\s*(\d+)\s*</count>")
 
 
+def driver_path():
+    return PATH.with_name("driver-count-recovery")
+
+
+def pending_recovery():
+    return any(path.exists() for path in (PATH, physical_path(), driver_path()))
+
+
 def restore_driver_count(path, journal):
     if not journal.exists():
         return
@@ -67,14 +75,17 @@ def restore_driver_count(path, journal):
                 if stream.read(len(replacement)) == replacement and field[1] == b"1":
                     stream.seek(field.start(1))
                     stream.write(original)
-    journal.unlink()
+    if journal == driver_path():
+        clear_record(journal)
+    else:
+        journal.unlink()
 
 
 @contextmanager
 def single_head_driver(path=DRIVER_SETTINGS, journal=None):
     # Each adapter reads the shared count when its driver starts. Journal the
     # field before changing it so the existing desktop watchdog can undo it.
-    journal = journal or PATH.with_name("driver-count-recovery")
+    journal = journal or driver_path()
     restore_driver_count(path, journal)
     if not path.exists():
         yield
@@ -87,6 +98,7 @@ def single_head_driver(path=DRIVER_SETTINGS, journal=None):
     if int(original) == 1:
         yield
         return
+    journal.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=journal.parent, delete=False) as record:
         record.write(original)
         temp = Path(record.name)
@@ -95,6 +107,8 @@ def single_head_driver(path=DRIVER_SETTINGS, journal=None):
     finally:
         temp.unlink(missing_ok=True)
     try:
+        if journal == driver_path():
+            login_recovery(True)
         with path.open("r+b", buffering=0) as stream:
             stream.seek(field.start(1))
             if stream.read(len(original)) != original:
@@ -183,7 +197,7 @@ def write_record(path, record):
 
 def clear_record(path):
     path.unlink(missing_ok=True)
-    if not PATH.exists() and not physical_path().exists():
+    if not pending_recovery():
         login_recovery(False)
 
 
@@ -288,7 +302,7 @@ def isolate_physical_displays(session):
 
 
 def restore(session, windows=(), *, keep_virtual=False, retain_record=False):
-    restore_driver_count(DRIVER_SETTINGS, PATH.with_name("driver-count-recovery"))
+    restore_driver_count(DRIVER_SETTINGS, driver_path())
     applying = False
 
     def attempt():
@@ -406,6 +420,13 @@ def session_guard(session, args, startup=None):
     sign_in = "--sign-in" in args
     if watching:
         wait_for_host(int(args[1]))
+    if at_login:
+        # RunOnce was consumed before launch. Keep a retry even if sign-in
+        # stalls or the mutex owner survives our bounded wait.
+        if not pending_recovery():
+            yield None
+            return
+        login_recovery(True)
     if sign_in or at_login:
         # Auto sign-in can leave Windows locked until the user arrives. Wait
         # before taking the mutex or touching windows and display topology.
@@ -418,7 +439,8 @@ def session_guard(session, args, startup=None):
         cleanup.callback(stop.Close)
         # At sign-in, RunOnce may already be restoring the interrupted session.
         # Let it finish before the scheduled workspace launch takes ownership.
-        result = win32event.WaitForSingleObject(mutex, 60000 if sign_in else 0)
+        timeout = 60000 if sign_in else 5000 if at_login else 0
+        result = win32event.WaitForSingleObject(mutex, timeout)
         if result == win32event.WAIT_TIMEOUT and restoring:
             win32event.SetEvent(stop)
             result = win32event.WaitForSingleObject(mutex, 30000)
@@ -428,6 +450,10 @@ def session_guard(session, args, startup=None):
                 return
             raise RuntimeError("A VRM session is still running. Close it or use Restore physical desktop.")
         cleanup.callback(win32event.ReleaseMutex, mutex)
+        if at_login and not pending_recovery():
+            login_recovery(False)
+            yield None
+            return
         if watching and not any(path.exists() and json.loads(path.read_text(encoding="utf-8"))["id"] == args[2]
                                 for path in (PATH, physical_path())):
             yield None
@@ -449,7 +475,7 @@ def session_guard(session, args, startup=None):
         except Exception as error:
             # Windows removes RunOnce before invoking it. A disconnected monitor
             # or rejected display change must leave a path to recovery at next login.
-            if at_login and (PATH.exists() or physical_path().exists()):
+            if at_login and pending_recovery():
                 try:
                     login_recovery(True)
                 except OSError as registry_error:

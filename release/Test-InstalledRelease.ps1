@@ -38,6 +38,48 @@ function Test-InstalledInventory {
     & $python -IsB (Join-Path $PSScriptRoot 'verify_install.py') $app --report $reports[0].FullName
     if ($LASTEXITCODE -ne 0) { throw 'Installed payload failed qualification inventory verification.' }
 }
+function Test-PendingUninstall {
+    # Simulate over-the-shoulder elevation: the account running unins000 has
+    # no journals. Only this disposable, separately registered profile does.
+    $root = Join-Path $env:TEMP ('vrm-profile-' + [guid]::NewGuid().ToString('N'))
+    $data = Join-Path $root 'AppData\Local\VRM'
+    $profiles = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    $key = Join-Path $profiles "S-1-5-21-$(Get-Random)-$(Get-Random)-$(Get-Random)-1001"
+    $names = @('desktop-recovery.json','physical-displays-recovery.json','driver-count-recovery')
+    New-Item -ItemType Directory -Path $root | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $data -Force | Out-Null
+        New-Item -Path $key | Out-Null
+        try {
+            New-ItemProperty -LiteralPath $key -Name ProfileImagePath -Value $root -PropertyType ExpandString | Out-Null
+            foreach ($mask in 1..7) {
+                $files = @(foreach ($i in 0..2) {
+                    if ($mask -band (1 -shl $i)) { Join-Path $data $names[$i] }
+                })
+                foreach ($journal in $files) { [IO.File]::WriteAllText($journal, 'fixture') }
+                $log = Join-Path $release "blocked-uninstall-$mask.log"
+                $proc = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/LOG=`"$log`"") -WindowStyle Hidden -PassThru -Wait
+                if ($proc.ExitCode -eq 0 -or !(Select-String -LiteralPath $log -SimpleMatch 'VRM recovery pending or profile inaccessible' -Quiet)) {
+                    throw "Expected recovery refusal for mask $mask. See $log."
+                }
+                foreach ($path in @($registry, $python, $uninstaller, $shortcuts, (Join-Path $app 'python\pythonw.exe'))) {
+                    if (!(Test-Path -LiteralPath $path)) { throw "Blocked uninstall removed $path." }
+                }
+                Get-ScheduledTask -TaskName $signInTask -ErrorAction Stop | Out-Null
+                if ($ExerciseAdapters) {
+                    Get-Service -Name VrmDisplayAdapters -ErrorAction Stop | Out-Null
+                    & (Join-Path $app 'bin\VrmPersistentAdapters.exe') verify-sides
+                    if ($LASTEXITCODE -ne 0) { throw 'Blocked uninstall disrupted adapters.' }
+                }
+                Test-InstalledInventory
+                foreach ($journal in $files) {
+                    if ([IO.File]::ReadAllText($journal) -ne 'fixture') { throw "Changed journal $journal." }
+                    Remove-Item -LiteralPath $journal
+                }
+            }
+        } finally { Remove-Item -LiteralPath $key -Force }
+    } finally { Remove-Item -LiteralPath $root -Force -Recurse }
+}
 try {
     Invoke-Setup $installer (Join-Path $release 'install.log')
     if (!(Test-Path -LiteralPath $registry) -or (Get-FileHash -LiteralPath $manifest).Hash -ne $report.components_sha256) {
@@ -160,6 +202,8 @@ startup.set_enabled(True)
             $result.steps[$pass] = @($devices.InstanceId | Sort-Object)
         }
     }
+    Test-PendingUninstall
+    $result.steps.pending_uninstall = 'passed: all seven combinations in a separate profile'
     Invoke-Setup $uninstaller (Join-Path $release 'uninstall.log')
     if (Get-ScheduledTask -TaskName $signInTask -ErrorAction SilentlyContinue) { throw 'Uninstall left the VRM sign-in task.' }
     if (Get-Service -Name VrmDisplayAdapters -ErrorAction SilentlyContinue) {

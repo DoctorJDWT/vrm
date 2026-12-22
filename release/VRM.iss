@@ -49,15 +49,60 @@ begin
     Result := Format('Microsoft Visual C++ runtime setup returned %d.', [Code]);
 end;
 
+function RecoveryAttributes(Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function MissingJournal(Path: String): Boolean;
+var ErrorCode: Integer;
+begin
+  Result := False;
+  if RecoveryAttributes(Path) <> $FFFFFFFF then exit;
+  ErrorCode := DLLGetLastError;
+  { Access denied or an unavailable volume is not proof of absence. }
+  Result := (ErrorCode = 2) or (ErrorCode = 3);
+end;
+
+function RecoveryClear(LocalData: String): Boolean;
+var Folder: String;
+begin
+  Folder := AddBackslash(LocalData) + 'VRM\';
+  Result := MissingJournal(Folder + 'desktop-recovery.json') and
+            MissingJournal(Folder + 'physical-displays-recovery.json') and
+            MissingJournal(Folder + 'driver-count-recovery');
+end;
+
+function ProfilesClear(): Boolean;
+const Profiles = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList';
+var Names: TArrayOfString;
+    I: Integer;
+    Root: String;
+    Shell: Variant;
+begin
+  Result := False;
+  if not RecoveryClear(ExpandConstant('{localappdata}')) then exit;
+  { UAC may have switched to another account. Include unloaded profiles. }
+  if not RegGetSubkeyNames(HKLM64, Profiles, Names) then exit;
+  if GetArrayLength(Names) = 0 then exit;
+  Shell := CreateOleObject('WScript.Shell');
+  for I := 0 to GetArrayLength(Names) - 1 do begin
+    if not RegQueryStringValue(HKLM64, Profiles + '\' + Names[I], 'ProfileImagePath', Root) then exit;
+    Root := Shell.ExpandEnvironmentStrings(Root);
+    if (Root = '') or (Pos('%', Root) <> 0) then exit;
+    if not RecoveryClear(AddBackslash(Root) + 'AppData\Local') then exit;
+  end;
+  Result := True;
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   Result := False;
   if CheckForMutexes('Local\VRMWorkspaceSession') then begin
-    MsgBox('Close VRM Workspace before uninstalling.', mbError, MB_OK);
+    SuppressibleMsgBox('Close VRM Workspace before uninstalling.', mbError, MB_OK, IDOK);
     exit;
   end;
-  if FileExists(ExpandConstant('{localappdata}\VRM\desktop-recovery.json')) then begin
-    MsgBox('Choose Restore physical desktop in Start, then retry uninstall.', mbError, MB_OK);
+  if not ProfilesClear() then begin
+    Log('VRM recovery pending or profile inaccessible; uninstall blocked.');
+    SuppressibleMsgBox('Sign in as the affected user and choose Restore physical desktop in Start. Verify profile access, then retry uninstall.', mbError, MB_OK, IDOK);
     exit;
   end;
   Result := True;
@@ -103,6 +148,8 @@ var Code: Integer;
     Shortcut: String;
 begin
   if CurUninstallStep <> usUninstall then exit;
+  if not InitializeUninstall() then
+    RaiseException('VRM recovery or session state changed before uninstall.');
   RemoveSignInTasks();
   if not Exec(ExpandConstant('{app}\bin\VrmPersistentAdapters.exe'), 'remove-service', '', SW_HIDE,
               ewWaitUntilTerminated, Code) or (Code <> 0) then
