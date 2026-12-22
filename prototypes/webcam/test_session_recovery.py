@@ -13,6 +13,15 @@ import monitor_settings as settings
 
 
 class SessionRecovery(unittest.TestCase):
+    def test_settings_destinations_migrate_without_losing_priority_or_help(self):
+        self.assertEqual(session.remembered_page("Advanced"), "Performance")
+        self.assertEqual(session.remembered_page("Workspace"), "Displays")
+        self.assertEqual(session.remembered_page("Displays & performance"), "Displays")
+        self.assertEqual(session.remembered_page("Quick tutorial"), "Help & recovery")
+        self.assertEqual(session.remembered_page({}), "Displays")
+        for destination in session.SECTIONS:
+            self.assertEqual(session.remembered_page(destination), destination)
+
     def test_unchanged_layout_reattaches_once_and_changed_layout_rebuilds(self):
         devices = {'Center': 'center'}
         for after, second, expected in [('same', None, None), ('same', 'recover-display', 'recover-display'),
@@ -386,7 +395,7 @@ class SessionRecovery(unittest.TestCase):
                             if first_start:
                                 show.assert_called_once()
                                 self.assertTrue(settings.load_preference(shown, False))
-                                self.assertEqual(settings.load_preference(section, ""), "Quick tutorial")
+                                self.assertEqual(settings.load_preference(section, ""), "Help & recovery")
                                 poll()
                                 show.assert_called_once()
                             else:
@@ -499,6 +508,7 @@ class SessionRecovery(unittest.TestCase):
             for name, value in (("Tk", controls), ("StringVar", Mock()), ("BooleanVar", Mock())):
                 mocks.enter_context(patch.object(session.tk, name, return_value=value))
             mocks.enter_context(patch.object(settings, "theme"))
+            mocks.enter_context(patch.object(settings, "DisplayMap"))
             buttons = mocks.enter_context(patch.object(ttk, "Button"))
             buttons.return_value.winfo_reqheight.return_value = 30
             mocks.enter_context(patch.object(ttk, "Frame"))
@@ -576,6 +586,7 @@ class SessionRecovery(unittest.TestCase):
                 for name, value in (("Tk", controls), ("StringVar", Mock()), ("BooleanVar", Mock())):
                     mocks.enter_context(patch.object(session.tk, name, return_value=value))
                 mocks.enter_context(patch.object(settings, "theme"))
+                mocks.enter_context(patch.object(settings, "DisplayMap"))
                 buttons = mocks.enter_context(patch.object(ttk, "Button"))
                 buttons.return_value.winfo_reqheight.return_value = 30
                 mocks.enter_context(patch.object(ttk, "Frame"))

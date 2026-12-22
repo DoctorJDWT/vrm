@@ -266,6 +266,58 @@ def workspace_theme():
     return load_preference(PATH.with_name("workspace-theme.json"), "Dark Glass")
 
 
+class DisplayMap(tk.Canvas):
+    def __init__(self, parent, panel, select, colors=None):
+        self.px = panel.px
+        self.choose = select
+        self.boxes = {}
+        self.active = None
+        self.colors = colors or {"window": BG, "control": EDGE, "text": TEXT,
+                                 "selected": ACCENT, "selected_text": BG}
+        super().__init__(parent, height=self.px(154), width=1, highlightthickness=0,
+                         background=self.colors["window"], cursor="hand2")
+        self.bind("<Configure>", self.paint)
+        self.bind("<Button-1>", self.pick)
+
+    def show(self, boxes, active):
+        self.boxes, self.active = boxes, active
+        self.paint()
+
+    def paint(self, event=None):
+        self.delete("all")
+        self.targets = {}
+        width, height = self.winfo_width(), self.winfo_height()
+        if width < 10 or not self.boxes:
+            return
+        for role in sorted(self.boxes, key=lambda name: name == self.active):
+            left, top, right, bottom = self.boxes[role]
+            center_x = (left + right) * width / 2
+            center_y = (top + bottom) * height / 2
+            half_width = max(self.px(11), (right - left) * width / 2 - 2)
+            half_height = max(self.px(11), (bottom - top) * height / 2 - 2)
+            center_x = max(half_width, min(width - half_width, center_x))
+            center_y = max(half_height, min(height - half_height, center_y))
+            selected = role == self.active
+            ink = self.colors["selected_text" if selected else "text"]
+            left, right = center_x - half_width, center_x + half_width
+            top, bottom = center_y - half_height, center_y + half_height
+            radius = self.px(6)
+            tile = self.create_polygon(left + radius, top, right - radius, top, right, top,
+                                       right, top + radius, right, bottom - radius, right, bottom,
+                                       right - radius, bottom, left + radius, bottom, left, bottom,
+                                       left, bottom - radius, left, top + radius, left, top,
+                                       smooth=True, fill=self.colors["selected" if selected else "control"],
+                                       outline=ink if "button_text" in self.colors else "")
+            label = self.create_text(center_x, center_y, text=str(ALL_ROLES.index(role) + 1),
+                                     font=("Segoe UI", 11, "bold"), fill=ink)
+            self.targets[tile] = self.targets[label] = role
+
+    def pick(self, event):
+        hits = self.find_overlapping(event.x, event.y, event.x, event.y)
+        if hits:
+            self.choose(self.targets[hits[-1]], event)
+
+
 class LayoutEditor:
     def __init__(self, dialog, settings, modes, apply, screen_width, bridge, on_move,
                  add_monitor=None, remove_monitor=None, window_zones=False, *,
@@ -301,7 +353,9 @@ class LayoutEditor:
         snap_path = PATH.with_name("layout-snap.json")
         self.snap = tk.BooleanVar(dialog, load_preference(snap_path, True))
         self.selected = tk.StringVar(dialog, self.role)
+        self.identify_timer = None
         colors = theme(dialog)
+        self.high_contrast = bool(colors)
         self.outline_color = colors["text"] if colors else "#b6c3c3"
         self.selection_color = colors["selected"] if colors else ACCENT
         self.canvas = tk.Canvas(dialog, bg="#fe00fd", highlightthickness=0)
@@ -314,6 +368,10 @@ class LayoutEditor:
         self.inspector.title("VRM layout controls")
         glass = self.glass = Glass(self.inspector, "Edit zone layout" if window_zones else "Edit monitor layout", dialog.destroy, on_move)
         gap = glass.px(8)
+        self.map = DisplayMap(glass.body, glass, self.start_map_drag, colors)
+        self.map.grid(sticky="ew", pady=(0, gap))
+        self.map.bind("<B1-Motion>", self.move_on_map)
+        self.map.bind("<ButtonRelease-1>", lambda _: self.finish_drag())
         picker = ttk.Frame(glass.body)
         picker.grid(sticky="ew", pady=(0, gap * 2))
         picker.columnconfigure(1, weight=1)
@@ -321,19 +379,21 @@ class LayoutEditor:
         roles = ttk.Combobox(picker, width=10, font=("Segoe UI", 10), textvariable=self.selected, values=list(modes), state="readonly")
         roles.grid(row=0, column=1, sticky="ew")
         roles.bind("<<ComboboxSelected>>", lambda _: self.select(self.selected.get()))
+        ttk.Button(picker, text="Identify", command=self.identify).grid(row=0, column=2, padx=(gap, 0))
         picker_actions = ttk.Frame(picker)
-        picker_actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(gap, 0))
+        picker_actions.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(gap, 0))
+        picker_actions.columnconfigure((0, 1), weight=1, uniform="actions")
         if add_monitor:
             ttk.Button(picker_actions, text="Add zone" if window_zones else "Add monitor", style="Add.TButton",
                        command=lambda: add_monitor(glass)).grid(
-                           row=0, column=0, padx=(0, gap if remove_monitor else 0))
+                           row=0, column=0, sticky="ew", padx=(0, gap if remove_monitor else 0))
         self.close_buttons = {}
         self.remove_selected = None
         if remove_monitor:
             self.remove_selected = ttk.Button(
                 picker_actions, text="Remove zone" if window_zones else "Remove monitor", style="Remove.TButton",
                 command=lambda: remove_monitor(glass, self.role))
-            self.remove_selected.grid(row=0, column=int(bool(add_monitor)))
+            self.remove_selected.grid(row=0, column=int(bool(add_monitor)), sticky="ew")
             self.close_inset = glass.px(12)
             self.close_size = glass.px(26)
             close_style = remove_button_style(self.canvas, self.close_size, colors)
@@ -349,42 +409,51 @@ class LayoutEditor:
         action_padding = (gap if second_row else 0, 0)
         ttk.Button(picker_actions, text="Smart Align", command=self.smart_align,
                    state="normal" if len(modes) > 1 else "disabled").grid(
-                       row=second_row, column=0, sticky="w", padx=(0, gap), pady=action_padding)
+                       row=second_row, column=0, sticky="ew", padx=(0, gap), pady=action_padding)
         if duplicate_monitor:
             ttk.Button(picker_actions, text="Duplicate zone" if window_zones else "Duplicate monitor",
                        command=lambda: self.duplicate(duplicate_monitor)).grid(
-                           row=second_row, column=1, sticky="w", pady=action_padding)
+                           row=second_row, column=1, sticky="ew", pady=action_padding)
         style = ttk.Style(dialog)
         from monitor_gizmo import MonitorGizmo
         self.gizmo = MonitorGizmo(self.canvas, glass.px)
-        style.configure("Layout.TNotebook", borderwidth=0, tabmargins=0)
-        style.configure("Layout.TNotebook.Tab", padding=(gap, gap // 2), foreground=MUTED)
-        style.map("Layout.TNotebook.Tab", foreground=[("selected", BG)],
-                  background=[("selected", ACCENT), ("active", EDGE)])
         style.configure("LayoutGroup.TLabel", font=("Segoe UI", 10, "bold"), foreground=ACCENT)
         style.configure("Layout.TSpinbox", fieldbackground=PANEL, background=EDGE, foreground=TEXT,
                         arrowcolor=TEXT, insertcolor=TEXT, padding=(gap // 2, gap // 3))
         style.map("Layout.TSpinbox", bordercolor=[("invalid", "#ffd1cc"), ("focus", ACCENT)])
-        style.configure("Layout.TEntry", padding=(gap // 2, gap // 3))
+        style.configure("Layout.TEntry", padding=(gap, gap * 3 // 4))
         style.map("Layout.TEntry", foreground=[("disabled", MUTED)],
                   bordercolor=[("invalid", "#ffd1cc"), ("focus", ACCENT)])
         if colors:
             style.configure("LayoutGroup.TLabel", foreground=colors["text"])
-            style.configure("Layout.TNotebook.Tab", foreground=colors["text"], background=colors["control"])
-            style.map("Layout.TNotebook.Tab", foreground=[("selected", colors["selected_text"])],
-                      background=[("selected", colors["selected"])])
             style.configure("Layout.TSpinbox", fieldbackground=colors["window"], background=colors["control"],
                             foreground=colors["text"], arrowcolor=colors["button_text"], insertcolor=colors["text"])
             for field_style in ("Layout.TSpinbox", "Layout.TEntry"):
                 style.map(field_style, foreground=[("disabled", colors["disabled"])],
                           bordercolor=[("invalid", colors["text"]), ("focus", colors["selected"])])
-        else:
-            style.configure("Layout.TNotebook", bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE)
-            style.configure("Layout.TNotebook.Tab", bordercolor=EDGE, lightcolor=EDGE, darkcolor=EDGE,
-                            focuscolor=TEXT)
-        self.notebook = ttk.Notebook(glass.body, style="Layout.TNotebook")
-        self.notebook.grid(sticky="ew")
-        self.notebook.enable_traversal()
+        self.sections = {}
+        self.headers = {}
+        self.field_sections = {}
+        self.expanded = set()
+        transforms = ttk.Frame(glass.body)
+        transforms.grid(sticky="ew")
+        for column in range(3):
+            transforms.columnconfigure(column, weight=1, uniform="transform")
+        for index, (key, label) in enumerate((("x", "Horizontal"), ("y", "Vertical"), ("depth", "Depth"),
+                                               ("yaw", "Turn"), ("pitch", "Tilt"), ("roll", "Roll"))):
+            row, column = divmod(index, 3)
+            padding = (gap if column else 0, 0)
+            ttk.Label(transforms, text=f"{label} ({PLACEMENT_FIELDS[key][1]})").grid(
+                row=row * 2, column=column, sticky="w", padx=padding, pady=(gap, 2))
+            variable = tk.StringVar(transforms)
+            field = ttk.Entry(transforms, textvariable=variable, width=7, style="Layout.TEntry", font=("Segoe UI", 10))
+            field.grid(row=row * 2 + 1, column=column, sticky="ew", padx=padding)
+            field.bind("<Return>", self.field_change)
+            field.bind("<FocusOut>", self.field_change)
+            self.fields[key] = variable, field
+        self.placement_hint = ttk.Label(glass.body, style="Status.TLabel")
+        glass.wrap(self.placement_hint)
+        self.placement_hint.grid(sticky="ew", pady=(gap, 0))
 
         def toggle_snap():
             enabled = self.snap.get()
@@ -396,35 +465,32 @@ class LayoutEditor:
                 return
             self.finish_drag()
 
-        tabs = {
-            "Placement": [
-                ("Frame", [("diagonal_inches", "Screen diagonal"), ("ratio", "Frame ratio"),
-                           ("curvature", "Curvature")]),
-                ("Position on output", [("x", "Horizontal offset"), ("y", "Vertical offset"), ("depth", "Depth offset")]),
-            ],
-            "Angle & tracking": [
-                ("Rotation", [("yaw", "Turn"), ("pitch", "Tilt"), ("roll", "Roll")]),
-                ("Follow head movement", [("orbit_horizontal", "Horizontal"), ("orbit_vertical", "Vertical")]),
-            ],
-            "Display": [
-                ("Display mode", [("resolution_ratio", "Aspect ratio"), ("resolution", "Resolution"),
-                                  ("refresh_hz", "Refresh rate"), ("orientation", "Orientation")]),
-                ("Advanced Windows position", [("desktop_x", "Desktop X"), ("desktop_y", "Desktop Y")]),
-            ],
+        ttk.Checkbutton(glass.body, text="Snap to grid and monitors", variable=self.snap,
+                        command=toggle_snap, style="Switch.TCheckbutton").grid(sticky="w", pady=gap)
+        groups = {
+            "Size & shape": [("diagonal_inches", "Screen diagonal"), ("ratio", "Frame ratio"), ("curvature", "Curvature")],
+            "Display mode": [("resolution_ratio", "Aspect ratio"), ("resolution", "Resolution"),
+                             ("refresh_hz", "Refresh rate"), ("orientation", "Orientation")],
+            "Follow head movement": [("orbit_horizontal", "Horizontal"), ("orbit_vertical", "Vertical")],
         }
         if window_zones:
-            del tabs["Display"]
-            dimensions = [("resolution", "Frame dimensions"), ("orientation", "Orientation")]
-            if virtual_home:
-                dimensions.insert(0, ("resolution_ratio", "Aspect ratio"))
-                dimensions.insert(2, ("refresh_hz", "Refresh rate"))
-            tabs["Source"] = [("Source dimensions", dimensions)]
+            if not virtual_home:
+                groups["Display mode"] = [("resolution", "Frame dimensions"), ("orientation", "Orientation")]
+        else:
+            groups["Windows desktop position"] = [("desktop_x", "Desktop X"), ("desktop_y", "Desktop Y")]
         self.source_controls = []
         self.source_status = source_status
-        for title, groups in tabs.items():
-            page = ttk.Frame(self.notebook, padding=(gap, gap // 2, gap, gap))
+        header_row = glass.body.grid_size()[1]
+        for title, rows in groups.items():
+            button = ttk.Button(glass.body, style="Nav.TButton", command=lambda name=title: self.toggle_section(name))
+            button.grid(row=header_row, sticky="ew", pady=(gap // 2, 0))
+            self.headers[title] = button
+            page = ttk.Frame(glass.body, padding=(gap, gap // 2, gap, gap))
             page.columnconfigure(1, weight=1)
-            self.notebook.add(page, text=title, underline=0)
+            page.grid(row=header_row + 1, sticky="ew")
+            header_row += 2
+            self.sections[title] = page
+            page.grid_remove()
             row = 0
             hints = []
 
@@ -436,71 +502,62 @@ class LayoutEditor:
                 row += 1
                 return label
 
-            for heading, rows in groups:
-                ttk.Label(page, text=heading, style="LayoutGroup.TLabel").grid(
-                    row=row, column=0, columnspan=3, sticky="w", pady=(gap, gap // 2))
-                row += 1
-                for key, label in rows:
-                    if key in ("orbit_horizontal", "orbit_vertical"):
-                        var = tk.BooleanVar(page)
-                        field = ttk.Checkbutton(page, text=label, variable=var, command=self.field_change,
-                                                style="Switch.TCheckbutton")
-                        field.grid(row=row, column=0, columnspan=3, sticky="w", pady=gap // 4)
+            for key, label in rows:
+                if key in ("orbit_horizontal", "orbit_vertical"):
+                    var = tk.BooleanVar(page)
+                    field = ttk.Checkbutton(page, text=label, variable=var, command=self.field_change,
+                                            style="Switch.TCheckbutton")
+                    field.grid(row=row, column=0, columnspan=3, sticky="w", pady=gap // 4)
+                else:
+                    field_label = ttk.Label(page, text=label)
+                    field_label.grid(row=row, column=0, sticky="w", padx=(0, gap))
+                    if key == "orientation":
+                        self.orientation_label = field_label
+                    elif key == "refresh_hz":
+                        self.refresh_label = field_label
+                    elif key == "resolution_ratio":
+                        self.resolution_ratio_label = field_label
+                    elif key == "resolution":
+                        self.resolution_label = field_label
+                    var = tk.StringVar(page)
+                    choice = key in ("resolution_ratio", "resolution", "refresh_hz", "ratio", "orientation")
+                    if key == "diagonal_inches":
+                        field = ttk.Combobox(page, textvariable=var, width=8, state="readonly")
+                        field.bind("<<ComboboxSelected>>", self.field_change)
+                        ttk.Label(page, text="in", style="Status.TLabel").grid(row=row, column=2, sticky="w",
+                                                                            padx=(gap // 2, 0))
+                    elif choice:
+                        field = ttk.Combobox(page, textvariable=var, state="readonly", width=13, font=("Segoe UI", 10))
+                        field.bind("<<ComboboxSelected>>", self.field_change)
                     else:
-                        field_label = ttk.Label(page, text=label)
-                        field_label.grid(row=row, column=0, sticky="w", padx=(0, gap))
-                        if key == "orientation":
-                            self.orientation_label = field_label
-                        elif key == "refresh_hz":
-                            self.refresh_label = field_label
-                        elif key == "resolution_ratio":
-                            self.resolution_ratio_label = field_label
-                        elif key == "resolution":
-                            self.resolution_label = field_label
-                        var = tk.StringVar(page)
-                        choice = key in ("resolution_ratio", "resolution", "refresh_hz", "ratio", "orientation")
-                        if key == "diagonal_inches":
-                            field = ttk.Combobox(page, textvariable=var, width=8, state="readonly")
-                            field.bind("<<ComboboxSelected>>", self.field_change)
-                            ttk.Label(page, text="in", style="Status.TLabel").grid(row=row, column=2, sticky="w",
-                                                                                padx=(gap // 2, 0))
-                        elif choice:
-                            field = ttk.Combobox(page, textvariable=var, state="readonly", width=13, font=("Segoe UI", 10))
-                            field.bind("<<ComboboxSelected>>", self.field_change)
+                        if key == "curvature":
+                            field = ttk.Spinbox(page, textvariable=var, from_=0, to=MAX_CURVATURE,
+                                                increment=5, width=8, command=self.field_change,
+                                                font=("Segoe UI", 10), style="Layout.TSpinbox")
                         else:
-                            if key == "curvature":
-                                field = ttk.Spinbox(page, textvariable=var, from_=0, to=MAX_CURVATURE,
-                                                    increment=5, width=8, command=self.field_change,
-                                                    font=("Segoe UI", 10), style="Layout.TSpinbox")
-                            else:
-                                field = ttk.Entry(page, textvariable=var, width=8, style="Layout.TEntry",
-                                                  font=("Segoe UI", 10))
-                            field.bind("<Return>", self.field_change)
-                            field.bind("<FocusOut>", self.field_change)
-                            unit = "px" if key.startswith("desktop_") else PLACEMENT_FIELDS[key][1]
-                            ttk.Label(page, text=unit, style="Status.TLabel").grid(
-                                row=row, column=2, sticky="w", padx=(gap // 2, 0))
-                        field.grid(row=row, column=1, columnspan=2 if choice else 1, sticky="ew", pady=gap // 4)
-                    self.fields[key] = var, field
-                    row += 1
-                if heading == "Frame":
-                    self.display_hint = add_hint()
-                    ttk.Button(page, text="Calibrate physical screen…", command=self.calibrate_display).grid(
-                        row=row, column=0, columnspan=3, sticky="w")
-                    row += 1
-                    ttk.Button(page, text="Fit available space", command=self.best_size).grid(
-                        row=row, column=1, columnspan=2, sticky="w", pady=(gap // 2, 0))
-                    row += 1
-                    add_hint("Match desktop uses the source aspect ratio. Curvature bends the frame in degrees. Fit available space resizes it to fit where it is.")
-                elif heading == "Display mode":
-                    add_hint("Automatic aims for up to 165 Hz on Center and 60 Hz on side displays, depending on available modes. Resolution sets which refresh rates are available.")
-            if title == "Placement":
-                ttk.Checkbutton(page, text="Snap to grid and monitors", variable=self.snap,
-                                command=toggle_snap, style="Switch.TCheckbutton").grid(
-                                    row=row, column=0, columnspan=3, sticky="w", pady=(gap, 0))
+                            field = ttk.Entry(page, textvariable=var, width=8, style="Layout.TEntry",
+                                              font=("Segoe UI", 10))
+                        field.bind("<Return>", self.field_change)
+                        field.bind("<FocusOut>", self.field_change)
+                        unit = "px" if key.startswith("desktop_") else PLACEMENT_FIELDS[key][1]
+                        ttk.Label(page, text=unit, style="Status.TLabel").grid(
+                            row=row, column=2, sticky="w", padx=(gap // 2, 0))
+                    field.grid(row=row, column=1, columnspan=2 if choice else 1, sticky="ew", pady=gap // 4)
+                self.fields[key] = var, field
+                self.field_sections[key] = title
                 row += 1
-                add_hint("Snapping aligns the frame to nearby grid lines and monitor edges while you drag.")
-            if title == "Angle & tracking":
+            if title == "Size & shape":
+                self.display_hint = add_hint()
+                ttk.Button(page, text="Calibrate physical screen…", command=self.calibrate_display).grid(
+                    row=row, column=0, columnspan=3, sticky="w")
+                row += 1
+                ttk.Button(page, text="Fit available space", command=self.best_size).grid(
+                    row=row, column=0, columnspan=3, sticky="w", pady=(gap // 2, 0))
+                row += 1
+                add_hint("Match desktop uses the source aspect ratio. Curvature bends the frame in degrees. Fit available space resizes it to fit where it is.")
+            elif title == "Display mode" and not window_zones:
+                add_hint("Automatic aims for up to 165 Hz on Center and 60 Hz on side displays, depending on available modes. Resolution sets which refresh rates are available.")
+            if title == "Follow head movement":
                 ttk.Label(page, text="Workspace aim", style="LayoutGroup.TLabel").grid(
                     row=row, column=0, columnspan=3, sticky="w", pady=(gap, gap // 2))
                 row += 1
@@ -510,20 +567,16 @@ class LayoutEditor:
                 self.resume_tracking = ttk.Button(actions, text="Resume tracking", command=lambda: self.set_static(False))
                 self.resume_tracking.pack(side="left", padx=(gap, 0))
                 row += 1
-            hint = add_hint()
 
             def wrap_hints(event, labels=hints):
                 for label in labels:
                     label.configure(wraplength=max(1, event.width - 2 * gap))
 
             page.bind("<Configure>", wrap_hints)
-            if title == "Placement":
-                self.placement_hint = hint
-            elif title == "Angle & tracking":
-                self.angle_hint = hint
-            else:
-                self.windows_hint = hint
-            if title == "Source":
+            if title == "Follow head movement":
+                self.angle_hint = add_hint()
+            if title == "Windows desktop position" or (window_zones and title == "Display mode"):
+                self.windows_hint = add_hint()
                 if source_status is not None:
                     ttk.Label(page, textvariable=source_status, style="Status.TLabel").grid(
                         row=row, column=0, columnspan=3, sticky="w", pady=(gap, 0))
@@ -533,21 +586,22 @@ class LayoutEditor:
                     button.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(gap, 0))
                     self.source_controls.append((button, available))
                     row += 1
-            if title == initial_tab or (title == "Source" and virtual_home and initial_tab == "Display"):
-                self.notebook.select(page)
-        save_hint = ttk.Label(glass.body, text="Apply layout saves the changes across all tabs.", style="Status.TLabel")
-        glass.wrap(save_hint)
-        save_hint.grid(sticky="ew", pady=(gap, 0))
-        self.error = ttk.Label(glass.body, style="Error.TLabel")
+        self.initial_section = {"Display": "Display mode", "Source": "Display mode",
+                                "Tracking": "Follow head movement"}.get(initial_tab)
+        if self.initial_section:
+            self.toggle_section(self.initial_section)
+        self.error = ttk.Label(glass.footer, style="Error.TLabel")
         glass.wrap(self.error)
-        self.error.grid(sticky="ew", pady=(gap, 0))
+        self.error.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, gap))
         self.error.grid_remove()
-        glass.footer.columnconfigure(0, weight=1)
-        glass.footer.columnconfigure(1, weight=1)
+        for column in range(3):
+            glass.footer.columnconfigure(column, weight=1)
+        ttk.Button(glass.footer, text="Reset pose", command=self.reset_pose).grid(
+            row=1, column=0, sticky="ew", padx=(0, gap))
         ttk.Button(glass.footer, text="Cancel", command=dialog.destroy).grid(
-            row=0, column=0, sticky="ew", padx=(0, gap))
+            row=1, column=1, sticky="ew", padx=(0, gap))
         ttk.Button(glass.footer, text="Apply layout", style="Apply.TButton", command=self.submit).grid(
-            row=0, column=1, sticky="ew")
+            row=1, column=2, sticky="ew")
         self.canvas.bind("<Configure>", lambda _: self.draw())
         self.canvas.bind("<ButtonPress-1>", self.press)
         self.canvas.bind("<ButtonRelease-1>", self.release)
@@ -557,6 +611,75 @@ class LayoutEditor:
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         self.populate()
         self.publish()
+        if initial_tab == "Identify":
+            dialog.after_idle(self.identify)
+
+    def update_headers(self):
+        pane = self.data[self.role]
+        for title, button in self.headers.items():
+            label = title
+            if title == "Display mode":
+                source = "desktop_x" not in self.fields and self.role != self.virtual_home
+                label = "Window source" if source else title
+                label += f"   {pane['width']} x {pane['height']}"
+                if not source and pane.get("refresh_hz"):
+                    label += f" / {pane['refresh_hz']} Hz"
+            elif title == "Size & shape" and self.last_diagonal:
+                label += f"   {float(self.last_diagonal):.1f} in"
+            expanded = title in self.expanded
+            style = "Open.Expand.TButton" if expanded else "Expand.TButton"
+            if self.high_contrast:
+                style = "Nav.TButton"
+                label = ("-   " if expanded else "+   ") + label
+            if button.cget("text") != label or button.cget("style") != style:
+                button.configure(text=label, style=style)
+
+    def toggle_section(self, title):
+        page = self.sections[title]
+        if title in self.expanded:
+            self.expanded.remove(title)
+            page.grid_remove()
+        else:
+            self.expanded.add(title)
+            page.grid()
+        self.update_headers()
+        self.glass.resize_to_content()
+        if title in self.expanded:
+            self.glass.reveal(page)
+
+    def reset_pose(self):
+        self.cancel_drag()
+        pane = self.data[self.role]
+        for key in ("x", "y", "depth", "yaw", "pitch", "roll"):
+            pane[key] = self.base[self.role].get(key, 0)
+            self.fields[key][1].state(["!invalid"])
+        self.publish()
+        self.update_offsets(force=True)
+        for key in ("depth", "yaw", "pitch", "roll"):
+            self.fields[key][0].set(f"{pane[key]:.6g}")
+        self.field_change()
+
+    def identify(self):
+        if self.identify_timer is not None:
+            self.canvas.after_cancel(self.identify_timer)
+        self.identify_timer = self.canvas.after(3000, self.hide_numbers)
+        self.draw()
+
+    def hide_numbers(self):
+        self.identify_timer = None
+        self.canvas.delete("identity")
+
+    def start_map_drag(self, role, event):
+        if self.select(role) and not self.attached_side():
+            self.drag = (0, 0, self.geometry(role), dict(self.data[role]))
+            self.map_origin = event.x, event.y
+            self.last_point = (0, 0)
+
+    def move_on_map(self, event):
+        if self.drag is not None:
+            _, _, width, height = self.viewport()
+            self.move_to((event.x - self.map_origin[0]) * width / self.map.winfo_width(),
+                         (event.y - self.map_origin[1]) * height / self.map.winfo_height())
 
     def calibrate_display(self):
         from tkinter import simpledialog
@@ -695,14 +818,16 @@ class LayoutEditor:
             self.fields[error.key][1].state(["invalid"])
         if focus_field and isinstance(error, FieldError):
             field = self.fields[error.key][1]
-            self.notebook.select(field.master)
+            section = self.field_sections.get(error.key)
+            if section and section not in self.expanded:
+                self.toggle_section(section)
             field.focus_set()
             field.selection_range(0, "end")
         self.error.configure(text=str(error))
         self.error.grid()
-        self.error.update_idletasks()
-        self.glass.update_scroll()
-        self.glass.reveal(self.error)
+        self.glass.resize_to_content()
+        if focus_field and isinstance(error, FieldError):
+            self.glass.reveal(field)
 
     def constrain_position(self, role, pane):
         from preview import BoundedWorkspace, NEUTRAL, VIEW_HEIGHT, VIEW_WIDTH, placement_group
@@ -736,16 +861,14 @@ class LayoutEditor:
     def populate(self):
         p = self.data[self.role]
         self.selected.set(self.role)
-        if self.virtual_home:
-            self.notebook.tab(2, text="Display" if self.role == self.virtual_home else "Source")
         if self.remove_selected is not None:
             self.remove_selected.state(["disabled" if self.role == "Center" else "!disabled"])
         for button, available in self.source_controls:
             button.state(["!disabled" if available(self.role) else "disabled"])
         if self.attached_side():
-            hint = "The center handles move and rotate the hinged group. Set this monitor's size under Frame."
+            hint = "The center handles move and rotate the hinged group. Change size under Size & shape."
         else:
-            hint = "Drag a ring to turn, tilt or roll. Tap, hold or drag a side arrow to move along its axis. Drag the monitor to pan. Set size under Frame."
+            hint = "Drag a display to move it. Drag a ring to rotate. Positive depth brings it closer."
         self.placement_hint.configure(text=hint)
         static = self.data["Center"].get("static_eye") is not None
         self.resume_tracking.state(["!disabled" if static else "disabled"])
@@ -816,10 +939,13 @@ class LayoutEditor:
                     field.configure(state="disabled" if self.attached_side() else "normal")
                 if k in ("desktop_x","desktop_y"): field.configure(state="disabled" if self.role=="Center" else "normal")
                 value = 0 if k in ("desktop_x", "desktop_y") and self.role == "Center" else p.get(k, 0)
+            if k in ("depth", "yaw", "pitch", "roll"):
+                value = f"{value:.6g}"
             var.set("" if value is None else value)
         self.update_offsets(force=True)
 
     def update_offsets(self, *, force=False):
+        self.update_headers()
         self.outline(self.role)
         center, _ = self.projected_frames[self.role]
         _, _, w, h = self.viewport()
@@ -836,7 +962,8 @@ class LayoutEditor:
         for key in PLACEMENT_FIELDS:
             if key in ("x", "y", "scale"):
                 continue
-            p[key] = placement_value(key, v[key], from_text=True)
+            if key == "curvature" or v[key] != f"{p.get(key, 0):.6g}":
+                p[key] = placement_value(key, v[key], from_text=True)
         p.update(orbit_horizontal=v["orbit_horizontal"], orbit_vertical=v["orbit_vertical"])
         p["width"],p["height"] = map(int,v["resolution"].split(" x "))
         available = self.modes[self.role].get((p["width"],p["height"]), ())
@@ -883,7 +1010,9 @@ class LayoutEditor:
             self.constrain_position(self.role, p)
         for _, field in self.fields.values():
             field.state(["!invalid"])
-        self.error.grid_remove()
+        if self.error.winfo_manager():
+            self.error.grid_remove()
+            self.glass.resize_to_content()
         if p != self.data[self.role]:
             self.data[self.role] = p
             self.publish()
@@ -1024,9 +1153,23 @@ class LayoutEditor:
         for role in self.modes:
             c.tag_raise(self.outlines[role])
         c.tag_raise(self.outlines[self.role])
+        boxes = {}
+        for role in self.modes:
+            left, top, right, bottom = self.geometry(role)
+            boxes[role] = (left / w, top / h, right / w, bottom / h)
+        self.map.show(boxes, self.role)
         bounds = self.geometry(self.role)
         center, directions = self.projected_frames[self.role]
         self.gizmo.draw(center, bounds, self.viewport(), directions)
+        if self.identify_timer is not None:
+            c.delete("identity")
+            for role in self.modes:
+                left, top, right, bottom = self.geometry(role)
+                marker = c.create_text((left + right) / 2, (top + bottom) / 2,
+                                       text=f"{ALL_ROLES.index(role) + 1}   {role}", tags="identity",
+                                       fill=TEXT, font=("Segoe UI", 22, "bold"))
+                box = c.create_rectangle(*c.bbox(marker), fill=BG, outline=self.selection_color, tags="identity")
+                c.tag_lower(box, marker)
         self.update_offsets()
         self.update_diagonal()
         for axis,item in enumerate(self.guide_lines):
@@ -1218,6 +1361,8 @@ def edit(parent, settings, resolutions, apply, screen_width, output_area, bridge
             catcher.bind(sequence,handler)
         catcher.bind("<Escape>",lambda _:dialog.destroy())
         editor.glass.show(*position, output_area, owner)
+        if editor.initial_section:
+            dialog.after_idle(editor.glass.reveal, editor.sections[editor.initial_section])
         parent.wait_window(dialog)
     finally:
         bridge.write(None)
