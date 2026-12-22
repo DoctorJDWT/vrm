@@ -466,6 +466,7 @@ class LayoutEditorTests(unittest.TestCase):
         e.submit()
         self.apply.assert_not_called()
         self.assertIn("Depth", e.error.cget("text"))
+        self.assertIn("Precise placement", e.expanded)
         self.assertTrue(e.fields["depth"][1].instate(["invalid"]))
         self.assertFalse(e.select("Right"))
         self.assertEqual(e.selected.get(), "Center")
@@ -639,6 +640,64 @@ class LayoutEditorTests(unittest.TestCase):
 
 
 class GlassRevealTests(unittest.TestCase):
+    def test_panel_size_is_stable_and_bounded_by_output(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        settings.theme(root)
+        panel = Glass(root, "Settings", root.withdraw, lambda *_: None)
+        panel.output_area = (0, 0, 1920, panel.px(700))
+        with patch.object(settings, "load_preference", return_value=[]):
+            panel.use_panel_size()
+        self.assertEqual(panel.width, panel.px(460))
+        for size, height in (([453, 538], 538), ([605, 790], 700)):
+            with patch.object(settings, "load_preference", return_value=size):
+                panel.use_panel_size()
+            for content in (50, 1800):
+                panel.body.configure(height=panel.px(content))
+                root.update_idletasks()
+                self.assertEqual(panel.size_content(panel.width), panel.px(height))
+
+    def test_drag_all_borders_and_restore_dimensions(self):
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        settings.theme(root)
+        moved = Mock()
+        panel = Glass(root, "Settings", root.withdraw, moved)
+        ttk.Button(panel.footer, text="Close").grid()
+        area = (-9000, -9000, -5000, -5000)
+        with TemporaryDirectory() as folder, patch.object(settings, "PATH", Path(folder) / "monitors.json"), \
+             patch.object(root, "focus_force"), patch.object(win32gui, "SetForegroundWindow"):
+            panel.use_panel_size()
+            panel.show(-8000, -8000, area, 0)
+            root.update()
+            for edge in ("n", "s", "e", "w", "nw", "ne", "sw", "se"):
+                with self.subTest(edge=edge):
+                    left, top, right, bottom = win32gui.GetWindowRect(panel._window_handle())
+                    width, height = panel.size
+                    horizontal = 4 if "w" in edge else width - 4 if "e" in edge else width // 2
+                    vertical = 4 if "n" in edge else height - 4 if "s" in edge else height // 2
+                    start = dict(x=horizontal, y=vertical, rootx=left + horizontal, rooty=top + vertical)
+                    panel.event_generate("<Motion>", **start)
+                    self.assertTrue(panel.cget("cursor"))
+                    panel.event_generate("<ButtonPress-1>", **start)
+                    start["rootx"] += -17 if "w" in edge else 17
+                    start["rooty"] += -23 if "n" in edge else 23
+                    panel.event_generate("<B1-Motion>", **start)
+                    root.update()
+                    panel.event_generate("<ButtonRelease-1>", **start)
+                    root.update()
+                    self.assertEqual(win32gui.GetWindowRect(panel._window_handle()),
+                                     (left - 17 * ("w" in edge), top - 23 * ("n" in edge),
+                                      right + 17 * ("e" in edge), bottom + 23 * ("s" in edge)))
+                    self.assertEqual(panel.winfo_width(), panel.size[0])
+                    self.assertEqual(panel.footer.winfo_width(), panel.size[0] - 2 * panel.pad)
+            self.assertEqual(moved.call_count, 5)
+            panel.use_panel_size()
+            for saved, actual in zip((panel.width, panel.panel_height), panel.size):
+                self.assertAlmostEqual(saved, actual, delta=max(1, panel.scale))
+
     def test_first_reveal_has_the_final_scroll_layout(self):
         root = tk.Tk()
         root.withdraw()
@@ -698,6 +757,9 @@ def keyboard_check():
         test.setUp()
         e, root = test.editor, test.root
         e.inspector.deiconify()
+        root.update()
+        test.assertFalse(e.fields["depth"][1].winfo_ismapped())
+        e.headers["Precise placement"].invoke()
         root.update()
         size = e.fields["depth"][1]
         size.focus_force()

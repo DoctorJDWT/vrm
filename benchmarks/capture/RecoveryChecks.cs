@@ -13,6 +13,8 @@ internal static class RecoveryChecks
 
     internal static void Run()
     {
+        CheckTrace();
+        CheckPoseReuse();
         var clock = new Clock();
         int attempts = 0;
         static Exception InvalidCall() => new COMException("Invalid call", unchecked((int)0x887A0001));
@@ -94,6 +96,59 @@ internal static class RecoveryChecks
         result = ProjectionRecovery.Run(stop.Token, () => 0, (_, _) => attempts++, clock, power);
         Require(stop.IsCancellationRequested && attempts == 0 && result == null, "stop while suspended");
         Console.WriteLine("Projection recovery deadline, startup, independent outages, sleep and cancellation passed.");
+    }
+
+    private static void CheckPoseReuse()
+    {
+        float[] buffer = [1, 2, 3];
+        var first = ProjectionPose.Select(null, ref buffer, default);
+        first.Panes.CopyTo(buffer, 0);
+        Require(ReferenceEquals(first, ProjectionPose.Select(first, ref buffer, default)), "duplicate pose");
+        var moved = ProjectionPose.Select(first, ref buffer, System.Numerics.Vector4.One);
+        Require(moved.Viewer != first.Viewer && moved.Panes == first.Panes, "viewer-only change");
+        buffer[0] = 4;
+        var changed = ProjectionPose.Select(moved, ref buffer, moved.Viewer);
+        Require(changed.Panes[0] == 4 && first.Panes[0] == 1 && buffer != changed.Panes, "published pose ownership");
+    }
+
+    private static void CheckTrace()
+    {
+        var trace = new GpuFailureTrace { Stage = "present", SlotTimeouts = 3 };
+        List<PaneCapture> panes = [];
+        trace.SampleCounters(0, 0, panes);
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int frame = 1; frame <= 100; frame++)
+        {
+            trace.LastSubmit = System.Diagnostics.Stopwatch.GetTimestamp();
+            trace.Presented(trace.LastSubmit + 1);
+            trace.SampleCounters(frame, frame, panes);
+        }
+        Require(GC.GetAllocatedBytesForCurrentThread() == before, "trace allocated on hot path");
+        var folder = Directory.CreateTempSubdirectory("vrm-trace-");
+        try
+        {
+            var error = new COMException("synthetic", unchecked((int)0x887A0005));
+            void Save(string directory) => trace.Save(unchecked((int)0x887A0006), error,
+                new Size(7680, 4320), "test", 6, false, panes, directory);
+            for (int count = 0; count < 9; count++) Save(folder.FullName);
+            var files = folder.GetFiles("*.json");
+            Require(files.Length == 8, "trace file limit");
+            using var report = System.Text.Json.JsonDocument.Parse(File.ReadAllText(files[0].FullName));
+            var root = report.RootElement;
+            var samples = root.GetProperty("Samples");
+            Require(root.GetProperty("DeviceReason").GetString() == "0x887A0006" &&
+                root.GetProperty("Operation").GetString() == "0x887A0005" &&
+                root.GetProperty("Stage").GetString() == "present", "device failure metadata");
+            Require(samples.GetArrayLength() == 64 && samples[0].GetProperty("Presents").GetInt32() == 37 &&
+                samples[63].GetProperty("Presents").GetInt32() == 100, "trace wraparound");
+            Save(files[0].FullName);
+        }
+        finally
+        {
+            foreach (var file in folder.GetFiles()) file.Delete();
+            folder.Delete();
+        }
+        Console.WriteLine("GPU trace allocation, retention, failure isolation and sample ordering passed.");
     }
 
     private static void Require(bool condition, string operation)

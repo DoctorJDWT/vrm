@@ -13,6 +13,46 @@ import monitor_settings as settings
 
 
 class SessionRecovery(unittest.TestCase):
+    def test_watchdog_counts_idle_progress_and_requires_continuous_awake_time(self):
+        with ExitStack() as resources, patch.object(session.api, 'GetCursorPos') as cursor:
+            watch = session.ProjectionWatchdog(resources, 'Local\\VRMTest-' + session.uuid.uuid4().hex)
+            for second in range(30):
+                self.assertIsNone(watch.check(second, True))
+            for second in range(30, 60):
+                watch.sample.pack_into(watch.mapping, 0, second, 80, 7, 1, 2)
+                self.assertIsNone(watch.check(second, True))
+            for second in range(60, 100):
+                self.assertIsNone(watch.check(second, False))
+            for second in range(150, 170):
+                self.assertIsNone(watch.check(second, True))
+            cursor.side_effect = session.pywintypes.error(5, 'GetCursorPos', 'locked')
+            self.assertIsNone(watch.check(170, True))
+            cursor.side_effect = None
+            for second in range(171, 190):
+                self.assertIsNone(watch.check(second, True))
+            watch.sample.pack_into(watch.mapping, 0, 59, 80, 7, 1, 4)
+            self.assertIn('stage=present, presents=80, slot_timeouts=7', watch.check(190, True))
+
+    def test_watchdog_recovers_a_live_child_that_ignores_close(self):
+        tracker, child = Mock(), Mock()
+        tracker.poll.return_value = 0
+        child.poll.return_value = None
+        child.wait.side_effect = [session.subprocess.TimeoutExpired('projector', 5), -1]
+        child.kill.side_effect = lambda: setattr(child.poll, 'return_value', -1)
+        with TemporaryDirectory() as folder, ExitStack() as mocks:
+            mocks.enter_context(patch.object(settings, 'PATH', Path(folder) / 'monitors.json'))
+            mocks.enter_context(patch.object(session.subprocess, 'Popen', side_effect=[tracker, child]))
+            mocks.enter_context(patch.object(session.gui, 'FindWindow', return_value=123))
+            mocks.enter_context(patch.object(session.win32process, 'GetWindowThreadProcessId', return_value=(0, child.pid)))
+            post = mocks.enter_context(patch.object(session.gui, 'PostMessage'))
+            mocks.enter_context(patch.object(session.ProjectionWatchdog, 'check', return_value='stalled'))
+            stable = mocks.enter_context(patch.object(session, 'wait_for_stable_displays', return_value=True))
+            result = session.run_preview({'Center': 'DISPLAY1'}, 'physical', settings=settings.defaults(('Center',)))
+        self.assertEqual(result, 'recover-display')
+        post.assert_called_once_with(123, session.con.WM_CLOSE, 0, 0)
+        child.kill.assert_called_once()
+        stable.assert_called_once()
+
     def test_settings_destinations_migrate_without_losing_priority_or_help(self):
         self.assertEqual(session.remembered_page("Advanced"), "Performance")
         self.assertEqual(session.remembered_page("Workspace"), "Displays")
@@ -295,6 +335,74 @@ class SessionRecovery(unittest.TestCase):
                 self.assertEqual(result, None if stopping else "recover-display")
                 tracker.wait.assert_called_once_with(timeout=5)
 
+    def test_primary_switch_translates_all_windows_coordinates_without_changing_layout(self):
+        panes = settings.defaults()
+        devices = {role: role.lower() for role in settings.ROLES}
+        rects = {"Center": (0, 0, 1920, 1080), "Right": (1920, -300, 3840, 780),
+                 "Left": (-1920, 0, 0, 1080)}
+        modes = {(pane["width"], pane["height"]): (60,) for pane in panes.values()}
+        with patch.object(session, "native_rects", return_value=rects), \
+             patch.object(settings, "load_preference", return_value={}), \
+             patch.object(session.api, "EnumDisplaySettings", side_effect=lambda *_: SimpleNamespace(DisplayFrequency=60)), \
+             patch.object(session, "available_modes", return_value=modes), \
+             patch.object(session, "displays", return_value={}), patch.object(session, "commit"), \
+             patch.object(session, "stage") as stage:
+            for enabled in (True, False):
+                stage.reset_mock()
+                expected = session.apply_layout("physical", devices, panes, physical_primary=enabled)
+                calls = [call.args for call in stage.call_args_list]
+                self.assertEqual([name for name, _, primary in calls if primary], ["physical" if enabled else "center"])
+                self.assertTrue(calls[0][2])
+                positions = {name: (mode.Position_x, mode.Position_y) for name, mode, _ in calls}
+                self.assertEqual(positions["physical"], (0, 0) if enabled else (3840, -300))
+                self.assertEqual(positions["center"], (-3840, 300) if enabled else (0, 0))
+                self.assertEqual(expected["right"], (-1920, 0, 0, 1080) if enabled else rects["Right"])
+                self.assertEqual(expected["left"], (-5760, 300, -3840, 1380) if enabled else rects["Left"])
+
+    def test_primary_switch_saves_after_ready_and_rolls_back_on_failure(self):
+        for failure in (None, "stage", "preview"):
+            with self.subTest(failure=failure), TemporaryDirectory() as folder, ExitStack() as mocks:
+                path = Path(folder) / "physical-primary.json"
+                mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+                mocks.enter_context(patch.object(settings, "load", return_value=settings.defaults(("Center",))))
+                mocks.enter_context(patch.object(session, "virtual_groups", return_value={"key": ["center"]}))
+                mocks.enter_context(patch.object(session, "configure_physical_refresh"))
+                mocks.enter_context(patch.object(session, "projection_signature", return_value=None))
+                configured = ({"Center": "center"}, {})
+                configure = mocks.enter_context(patch.object(session, "configure", side_effect=[configured,
+                    RuntimeError("stage failed") if failure == "stage" else configured, configured]))
+                def preview(*args):
+                    self.assertFalse(path.exists())
+                    if configure.call_count == 1:
+                        return "physical-primary"
+                    if configure.call_count == 2:
+                        if failure == "preview":
+                            raise session.PreviewStartupError("no frame")
+                        args[7]()
+                    else:
+                        self.assertIn("previous primary display", args[4])
+                mocks.enter_context(patch.object(session, "run_preview", side_effect=preview))
+                session.run_layout("physical", ["center"], roles=("Center",))
+                self.assertEqual([call.kwargs["physical_primary"] for call in configure.call_args_list],
+                                 [False, True, False] if failure else [False, True])
+                self.assertEqual(settings.load_preference(path, False), failure is None)
+
+    def test_saved_physical_primary_can_fall_back_if_projector_cannot_start(self):
+        with TemporaryDirectory() as folder, ExitStack() as mocks:
+            path = Path(folder) / "physical-primary.json"
+            settings.save(True, destination=path)
+            mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
+            mocks.enter_context(patch.object(settings, "load", return_value=settings.defaults(("Center",))))
+            mocks.enter_context(patch.object(session, "virtual_groups", return_value={"key": ["center"]}))
+            mocks.enter_context(patch.object(session, "configure_physical_refresh"))
+            mocks.enter_context(patch.object(session, "projection_signature", return_value=None))
+            configure = mocks.enter_context(patch.object(session, "configure", return_value=({"Center": "center"}, {})))
+            preview = mocks.enter_context(patch.object(session, "run_preview", side_effect=[session.PreviewStartupError(), None]))
+            session.run_layout("physical", ["center"], roles=("Center",))
+            self.assertEqual([call.kwargs["physical_primary"] for call in configure.call_args_list], [True, False])
+            self.assertEqual(preview.call_args.args[6], "settings")
+            self.assertTrue(settings.load_preference(path, False))
+
     def test_layout_checks_all_extra_outputs_before_detaching_with_one_scan(self):
         panes = settings.defaults(("Center",))
         for extra in (("spare1", "spare2"), ("spare1", "foreign"), ()):
@@ -433,6 +541,20 @@ class SessionRecovery(unittest.TestCase):
                     yield from buttons(item)
 
             def interact():
+                def navigate(label):
+                    button = next(item for item in buttons(root) if str(item.cget("text")).startswith(label))
+                    button.invoke()
+                    root.update_idletasks()
+                    return settings.load_preference(path.with_name("settings-section.json"), "")
+
+                self.assertEqual(navigate("Options"), "General")
+                self.assertEqual(navigate("Performance"), "Performance")
+                self.assertEqual(navigate("<"), "General")
+                self.assertEqual(navigate("Tracking"), "Tracking & input")
+                self.assertEqual(navigate("Manual position"), "Manual viewer position")
+                self.assertEqual(navigate("<"), "Tracking & input")
+                self.assertEqual(navigate("Displays"), "Displays")
+                self.assertEqual(navigate("Saved layouts"), "Saved layouts")
                 save = next(button for button in buttons(root) if button.cget("text") == "Save current layout")
                 save.invoke()
                 save.invoke()

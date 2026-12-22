@@ -8,6 +8,10 @@ import win32con
 import win32gui
 
 
+RESIZE_CURSORS = {"w": "size_we", "e": "size_we", "n": "size_ns", "s": "size_ns",
+                  "nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw", "sw": "size_ne_sw"}
+
+
 class Glass(tk.Canvas):
     key = "#fe00fd"
     surface = "#192027"
@@ -30,8 +34,7 @@ class Glass(tk.Canvas):
         self.wrapped = []
         self.material_size = None
         self.size = None
-        self.minimum_height = 0
-        self.rail_width = 0
+        self.panel_height = None
         self.backdrop_tint = None
         self.pending_show = None
         self.reveal_idle = None
@@ -75,6 +78,7 @@ class Glass(tk.Canvas):
         self.footer.bind("<Configure>", self.queue_reveal, add="+")
         self.bind("<Map>", self.queue_reveal)
         self.bind("<Destroy>", self.dispose)
+        self.bind("<Motion>", self.hover_edge)
         self.bind("<ButtonPress-1>", self.start_move)
         self.bind("<B1-Motion>", self.move)
         self.bind("<ButtonRelease-1>", self.end_move)
@@ -181,13 +185,23 @@ class Glass(tk.Canvas):
         w, h = self.size
         return max(l, min(x, r-w)), max(t, min(y, b-h))
 
+    def use_panel_size(self):
+        from monitor_settings import PATH, load_preference
+        dimensions = load_preference(PATH.with_name("panel-size.json"), [])
+        if len(dimensions) != 2 or not all(type(value) is int and 0 < value <= 32768 for value in dimensions):
+            dimensions = (460, 540)
+        self.width = self.px(max(360, dimensions[0]))
+        self.panel_height = self.px(max(280, dimensions[1]))
+        self.fit_body(self.width - self.pad * 2 - self.scrollbar_width)
+
     def size_content(self, width):
         _, t, _, b = self.output_area
         footer_height = self.footer.winfo_reqheight()
         navigation_height = max((widget.winfo_reqheight() for widget in self.scroll_area.grid_slaves(row=0)), default=0)
         content_height = self.body.winfo_reqheight() + navigation_height
-        body_height = min(max(content_height, self.minimum_height),
-                          max(1, b - t - self.header - footer_height - self.pad))
+        chrome = self.header + footer_height + self.pad
+        desired = self.panel_height if self.panel_height else content_height + chrome
+        body_height = max(1, min(desired, b - t) - chrome)
         self.itemconfigure(self.scroll_item, width=width, height=body_height)
         self.coords(self.footer_item, self.pad, self.header + body_height)
         self.itemconfigure(self.footer_item, width=width, height=footer_height)
@@ -294,10 +308,11 @@ class Glass(tk.Canvas):
         self.origin = None
         self.update_idletasks()
         l, _, r, _ = output_area
-        w = min(r-l, max(self.width, self.body.winfo_reqwidth() + self.pad * 2 + self.scrollbar_width + self.rail_width,
-                         self.footer.winfo_reqwidth() + self.pad * 2))
+        preferred = self.width if self.panel_height else max(
+            self.width, self.body.winfo_reqwidth() + self.pad * 2 + self.scrollbar_width)
+        w = min(r-l, max(preferred, self.footer.winfo_reqwidth() + self.pad * 2))
         content_width = w - self.pad * 2
-        body_width = max(1, content_width - self.scrollbar_width - self.rail_width)
+        body_width = max(1, content_width - self.scrollbar_width)
         self.fit_body(body_width)
         self.update_idletasks()
         self.coords(self.title, self.pad * 2, self.header // 2)
@@ -351,26 +366,77 @@ class Glass(tk.Canvas):
     def _window_handle(self):
         return win32gui.GetAncestor(self.window.winfo_id(), win32con.GA_ROOT)
 
+    def resize_edge(self, event):
+        if self.panel_height is None or not self.size:
+            return ""
+        width, height = self.size
+        border, corner = self.px(7), self.px(21)
+        horizontal = "w" if event.x < corner else "e" if event.x >= width - corner else ""
+        vertical = "n" if event.y < corner else "s" if event.y >= height - corner else ""
+        if horizontal and vertical:
+            return vertical + horizontal
+        if min(event.x, width - 1 - event.x, event.y, height - 1 - event.y) < border:
+            return vertical + horizontal
+        return ""
+
+    def hover_edge(self, event):
+        cursor = RESIZE_CURSORS.get(self.resize_edge(event), "")
+        if self.cget("cursor") != cursor:
+            self.configure(cursor=cursor)
+
     def start_move(self, event):
-        if 0 <= event.x < self.bbox(self.close_item)[0] and 0 <= event.y < self.header:
-            x, y, _, _ = win32gui.GetWindowRect(self._window_handle())
-            self.origin = (x, y, event.x_root-x, event.y_root-y)
+        edge = self.resize_edge(event)
+        if edge or (0 <= event.x < self.bbox(self.close_item)[0] and 0 <= event.y < self.header):
+            self.origin = win32gui.GetWindowRect(self._window_handle()), event.x_root, event.y_root, edge
 
     def move(self, event):
-        if self.origin is not None:
-            _, _, dx, dy = self.origin
-            x, y = self.fit(event.x_root-dx, event.y_root-dy)
-            win32gui.SetWindowPos(self._window_handle(), 0, x, y, 0, 0,
+        if self.origin is None:
+            return
+        rect, start_x, start_y, edge = self.origin
+        left, top, right, bottom = rect
+        dx, dy = event.x_root - start_x, event.y_root - start_y
+        if not edge:
+            left, top = self.fit(left + dx, top + dy)
+            win32gui.SetWindowPos(self._window_handle(), 0, left, top, 0, 0,
                 win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+            return
+        west, north, east, south = self.output_area
+        minimum_width = min(right - left, max(self.px(360), self.footer.winfo_reqwidth() + self.pad * 2))
+        minimum_height = min(bottom - top, self.px(280))
+        if "w" in edge:
+            left = max(west, min(left + dx, right - minimum_width))
+        if "e" in edge:
+            right = min(east, max(right + dx, left + minimum_width))
+        if "n" in edge:
+            top = max(north, min(top + dy, bottom - minimum_height))
+        if "s" in edge:
+            bottom = min(south, max(bottom + dy, top + minimum_height))
+        if self.size == (right - left, bottom - top):
+            return
+        self.width, self.panel_height = right - left, bottom - top
+        self.size = self.width, self.panel_height
+        self.coords(self.close_item, self.width - self.pad, self.header // 2)
+        content_width = self.width - self.pad * 2
+        self.fit_body(content_width - self.scrollbar_width)
+        self.size_content(content_width)
+        self.update_material()
+        self.position_window(left, top, False)
 
     def end_move(self, event):
-        if self.origin is not None:
-            start = self.origin[:2]
-            self.move(event)
-            self.origin = None
-            position = win32gui.GetWindowRect(self._window_handle())[:2]
-            if position != start:
-                self.on_move(*position)
+        if self.origin is None:
+            return
+        rect, _, _, edge = self.origin
+        self.move(event)
+        self.origin = None
+        position = win32gui.GetWindowRect(self._window_handle())[:2]
+        if position != rect[:2]:
+            self.on_move(*position)
+        if edge and self.size != (rect[2] - rect[0], rect[3] - rect[1]):
+            from monitor_settings import PATH, save
+            try:
+                save([round(value / self.scale) for value in self.size], destination=PATH.with_name("panel-size.json"))
+            except OSError as error:
+                self.prompt("Panel size", str(error))
 
 
 def show_prompt(parent, title, message, area, owner=0, *, center=None, confirm=None, cancel="Cancel", content=None):

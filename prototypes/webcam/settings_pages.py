@@ -5,7 +5,7 @@ from math import isfinite
 
 import monitor_settings as ms
 
-SECTIONS = ("Displays", "Performance", "Tracking & input", "Appearance", "General", "Help & recovery")
+SECTIONS = ("Displays", "Performance", "Tracking & input", "Appearance", "General", "Help & recovery", "Saved layouts", "Manual viewer position")
 
 
 def remembered_page(value):
@@ -29,6 +29,7 @@ def build_display_picker(parent, widgets, settings, devices, screen_width, adjus
         refresh()
 
     overview = ms.DisplayMap(parent, widgets.panel, choose, high_contrast_colors())
+    overview.configure(height=widgets.panel.px(110))
     overview.grid(sticky="ew", pady=(0, widgets.gap))
     row = ttk.Frame(parent)
     row.grid(sticky="ew", pady=(0, widgets.gap))
@@ -61,7 +62,7 @@ def build_display_picker(parent, widgets, settings, devices, screen_width, adjus
         mode.configure(text="Window source" if source else "Display mode")
         rate = pane.get("refresh_hz")
         detail = "Window zone" if source else f"{rate} Hz" if rate else "Automatic refresh"
-        summary.configure(text=f"{ms.ALL_ROLES.index(active) + 1} - {active}   /   {pane['width']} x {pane['height']}   /   {detail}")
+        summary.configure(text=f"{pane['width']} x {pane['height']}   /   {detail}")
 
     refresh()
     return refresh
@@ -204,13 +205,13 @@ class SettingsWidgets:
 def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, apply_saved_layout):
     """Build the preset gallery and return its selection refresh callback."""
     layouts_path = ms.PATH.with_name("saved-layouts.json")
-    widgets.hint(layouts_section, "Select a saved layout to apply it. Save current layout creates a new preset from the active layout.")
+    widgets.hint(layouts_section, "Select a preview to apply it.")
     thumbnails = ttk.Frame(layouts_section)
-    thumbnails.grid(sticky="ew")
+    thumbnails.grid(row=2, sticky="ew")
     gap = widgets.gap
     panel = widgets.panel
     tiles = []
-    layout_columns = None
+    thumbnails.columnconfigure(0, weight=1)
 
     def highlight_layout():
         current = current_layout()
@@ -247,44 +248,42 @@ def build_saved_layouts(layouts_section, widgets, screen_width, current_layout, 
             update_layouts([*layouts[:index], {"name": name.strip(), "panes": layout}, *layouts[index + 1:]], index)
 
     def draw_layouts():
-        nonlocal layout_columns
-        layout_columns = None
         for tile in tiles:
             tile.master.destroy()
         tiles.clear()
         for index, entry in enumerate(layouts):
             layout = entry["panes"]
             label = entry["name"]
-            image = ms.layout_thumbnail(thumbnails, layout, screen_width, panel.px(80), panel.px(45))
+            image = ms.layout_thumbnail(thumbnails, layout, screen_width, panel.px(60), panel.px(34))
             card = ttk.Frame(thumbnails)
-            tile = ttk.Button(card, text=label, image=image, compound="top",
+            card.grid(row=index, column=0, sticky="ew", pady=(0, gap))
+            card.columnconfigure(0, weight=1)
+            tile = ttk.Button(card, text=label, image=image, compound="left", width=10,
                               command=lambda layout=layout: widgets.run_action(lambda: apply_saved_layout(layout)))
             tile.layout_label = label
             tile.layout_image = image
             tile.bind("<Return>", lambda event: event.widget.invoke())
-            tile.grid(sticky="ew", pady=(0, gap))
-            widgets.action_row(card, (
-                ("Rename", lambda layout=layout, index=index: edit_layout_name(layout, index)),
-                ("Remove", lambda index=index: update_layouts(layouts[:index] + layouts[index + 1:], index)),
-            ))
+            tile.grid(row=0, column=0, sticky="ew", padx=(0, gap))
+            actions = ttk.Frame(card)
+            actions.grid(row=0, column=1, sticky="ew")
+            actions.columnconfigure((0, 1), weight=1)
+            ttk.Button(actions, text="Rename", command=lambda layout=layout, index=index: widgets.run_action(
+                lambda: edit_layout_name(layout, index))).grid(row=0, column=0, sticky="ew", padx=(0, gap))
+            ttk.Button(actions, text="Remove", command=lambda index=index: widgets.run_action(
+                lambda: update_layouts(layouts[:index] + layouts[index + 1:], index))).grid(row=0, column=1, sticky="ew")
             tiles.append(tile)
-        reflow_layouts(thumbnails.winfo_width())
+
+            def reflow(event, tile=tile, actions=actions):
+                narrow = event.width < panel.px(375)
+                tile.grid_configure(padx=(0, 0 if narrow else gap))
+                actions.grid_configure(row=int(narrow), column=0 if narrow else 1,
+                                       pady=(gap if narrow else 0, 0))
+
+            card.bind("<Configure>", reflow)
         highlight_layout()
 
-    def reflow_layouts(width):
-        nonlocal layout_columns
-        if tiles:
-            tile_width = max(tile.master.winfo_reqwidth() for tile in tiles)
-            columns = max(1, min(3, width // (tile_width + gap)))
-            if columns == layout_columns:
-                return
-            layout_columns = columns
-            for index, tile in enumerate(tiles):
-                row, column = divmod(index, columns)
-                tile.master.grid(row=row, column=column, sticky="nsew", padx=(0, gap), pady=(0, gap))
-
-    thumbnails.bind("<Configure>", lambda event: reflow_layouts(event.width))
     save_layout_button = widgets.action(layouts_section, "Save current layout", save_current_layout)
+    save_layout_button.grid_configure(row=1)
     try:
         layouts = ms.load_layouts(layouts_path)
     except (OSError, ValueError) as error:
@@ -324,9 +323,9 @@ def build_tutorial(section, widgets, tutorial, *, window_mode, hybrid_home, sing
             widgets.hint(try_apps, "Use Add monitor in the layout editor if your layout only has one monitor.")
 
     explore = section(tutorial, "4. Explore more")
-    widgets.hint(explore, "Pick a workspace background in Appearance. " + (
-        "In Tracking & input, turn on Enable hand gestures and choose Calibrate pointing to try hand controls."
+    widgets.hint(explore, "Choose a background in Options > Appearance. " + (
+        "In Tracking, turn on Enable hand gestures and choose Calibrate pointing to try hand controls."
         if window_mode else
-        "In Performance, turn on Show FPS overlay to see how often each monitor updates."
+        "In Options > Performance, turn on Show FPS overlay to see how often each monitor updates."
     ))
     widgets.hint(explore, "Use Close workspace in the VRM tray menu, or press Ctrl+Alt+F12, to return to your physical desktop.")

@@ -15,7 +15,6 @@
     <EmbeddedResource Include="assets/TideVault.hlsl" LogicalName="TideVault.hlsl" />
     <InternalsVisibleTo Include="CaptureChecks" />
     <InternalsVisibleTo Include="GestureChecks" />
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <PackageReference Include="Vortice.D3DCompiler" Version="3.6.2" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />
     <PackageReference Include="Vortice.DXGI" Version="3.6.2" />
