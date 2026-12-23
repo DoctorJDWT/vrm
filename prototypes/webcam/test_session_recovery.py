@@ -360,7 +360,7 @@ class SessionRecovery(unittest.TestCase):
                 self.assertEqual(expected["left"], (-5760, 300, -3840, 1380) if enabled else rects["Left"])
 
     def test_primary_switch_saves_after_ready_and_rolls_back_on_failure(self):
-        for failure in (None, "stage", "preview"):
+        for failure in (None, "stage", "preview", "recover-display", "resume-workspace"):
             with self.subTest(failure=failure), TemporaryDirectory() as folder, ExitStack() as mocks:
                 path = Path(folder) / "physical-primary.json"
                 mocks.enter_context(patch.object(settings, "PATH", Path(folder) / "monitors.json"))
@@ -374,8 +374,10 @@ class SessionRecovery(unittest.TestCase):
                 def preview(*args):
                     self.assertFalse(path.exists())
                     if configure.call_count == 1:
-                        return "physical-primary"
+                        return "center-primary"
                     if configure.call_count == 2:
+                        if failure in ("recover-display", "resume-workspace"):
+                            return failure
                         if failure == "preview":
                             raise session.PreviewStartupError("no frame")
                         args[7]()
@@ -384,8 +386,8 @@ class SessionRecovery(unittest.TestCase):
                 mocks.enter_context(patch.object(session, "run_preview", side_effect=preview))
                 session.run_layout("physical", ["center"], roles=("Center",))
                 self.assertEqual([call.kwargs["physical_primary"] for call in configure.call_args_list],
-                                 [False, True, False] if failure else [False, True])
-                self.assertEqual(settings.load_preference(path, False), failure is None)
+                                 [True, False, True] if failure else [True, False])
+                self.assertEqual(settings.load_preference(path, True), failure is not None)
 
     def test_saved_physical_primary_can_fall_back_if_projector_cannot_start(self):
         with TemporaryDirectory() as folder, ExitStack() as mocks:

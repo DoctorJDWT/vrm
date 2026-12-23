@@ -15,6 +15,17 @@ internal static class RecoveryChecks
     {
         CheckTrace();
         CheckPoseReuse();
+        var denied = new UnauthorizedAccessException();
+        Require(!ProjectionRenderer.CanRecover(denied, false) && ProjectionRenderer.CanRecover(denied, true),
+            "only retry access denial after display loss");
+        int desktopChecks = 0, renders = 0;
+        var recovery = ProjectionRecovery.Run(default, () => 0, (_, present) =>
+        {
+            renders++;
+            if (renders == 1) { present(); throw denied; }
+            present();
+        }, desktopAvailable: () => ++desktopChecks != 2);
+        Require(recovery == null && renders == 2 && desktopChecks == 3, "skip recreation on secure desktop");
         var clock = new Clock();
         int attempts = 0;
         static Exception InvalidCall() => new COMException("Invalid call", unchecked((int)0x887A0001));

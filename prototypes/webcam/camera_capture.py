@@ -25,9 +25,11 @@ def camera_worker(connection, index):
                             camera.set(prop, value)
                         connection.send(None)
                 connection.send(opened)
-                while opened and connection.recv():
+                while opened and (request := connection.recv()):
                     try:
                         ok, frame = camera.read()
+                        if ok and request == "small" and frame is not None:
+                            frame = cv2.resize(frame, (320, 240), interpolation=cv2.INTER_AREA)
                     except (OSError, cv2.error):
                         ok, frame = False, None
                     connection.send(frame if ok else None)
@@ -38,6 +40,7 @@ def camera_worker(connection, index):
 
 
 class CameraCapture:
+    small = False
     """One outstanding frame per request. The owner can die even if DirectShow never returns."""
     OPEN_TIMEOUT = 12.
     TOTAL_OPEN_TIMEOUT = 16.
@@ -85,7 +88,7 @@ class CameraCapture:
         raise InterruptedError("Camera closing")
 
     def read(self):
-        self.connection.send(True)
+        self.connection.send("small" if self.small else True)
         frame = self._receive(self.READ_TIMEOUT)
         return frame is not None, frame
 

@@ -24,7 +24,8 @@ internal static class ProjectionRecovery
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(350);
 
     internal static Failure? Run(CancellationToken stop, Func<int> displayGeneration,
-        Action<Func<bool>, Action> render, TimeProvider? clock = null, ProjectionPower? power = null)
+        Action<Func<bool>, Action> render, TimeProvider? clock = null, ProjectionPower? power = null,
+        Func<bool>? desktopAvailable = null)
     {
         clock ??= TimeProvider.System;
         long? firstFailure = null;
@@ -38,6 +39,12 @@ internal static class ProjectionRecovery
         {
             if (powerWait is not null && WaitHandle.WaitAny(powerWait) == 0)
                 return null;
+            if (desktopAvailable != null && !desktopAvailable())
+            {
+                if (stop.WaitHandle.WaitOne(RetryDelay)) return null;
+                if (firstFailure.HasValue) firstFailure = clock.GetTimestamp();
+                continue;
+            }
             int currentResume = power?.ResumeGeneration ?? 0;
             if (currentResume != resumeGeneration)
             {

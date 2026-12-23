@@ -7,6 +7,10 @@ internal static class PointerChecks
     {
         var screen = Screen.AllScreens[0];
         var bounds = new Rectangle(-1600, -400, 257, 129);
+        if (SplitPointer.RecoveryTarget(bounds, bounds) != new Point(-1472, -336) ||
+            SplitPointer.RecoveryTarget(bounds, new Rectangle(-1601, -401, 2, 2)) != bounds.Location ||
+            SplitPointer.RecoveryTarget(bounds, new Rectangle(bounds.Right, bounds.Top, 100, 100)) != null)
+            throw new InvalidOperationException("Pointer recovery must stay inside both Center and the active cursor clip");
         var pose = new float[PaneScaler.PoseValuesPerPane * 2];
         SetPane(pose, 0, -1, 1, 1, 1);
         var desktop = new ProjectedWindows(1, bounds, true);

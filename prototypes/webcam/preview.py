@@ -129,6 +129,7 @@ class HeadTracker:
     def _open_camera(self):
         started = time.monotonic()
         camera = CameraCapture(self.camera_index, self.stop)
+        camera.small = self.hands is None
         if camera.opened:
             print(f"Camera {self.camera_index} opened in {time.monotonic() - started:.2f}s.",
                   file=sys.stderr, flush=True)
@@ -229,8 +230,9 @@ class HeadTracker:
                 mode = self.camera_mode
                 if mode in ("idle", "hands") or (mode == "hands_presence" and now < next_presence):
                     continue
-                cv2.resize(frame, (320, 240), dst=small, interpolation=cv2.INTER_AREA)
-                sample = sampler.sample(small, now)
+                if frame.shape != small.shape:
+                    cv2.resize(frame, (320, 240), dst=small, interpolation=cv2.INTER_AREA)
+                sample = sampler.sample(frame if frame.shape == small.shape else small, now)
                 face_seen = sample is not None
                 self.presence.update(face_seen, now)
                 if mode != "tracking":

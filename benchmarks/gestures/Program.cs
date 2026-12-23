@@ -12,6 +12,11 @@ internal static class Program
             return;
         }
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        if (args is ["--pointer-only"])
+        {
+            PointerChecks.Run();
+            return;
+        }
         if (args is ["--placement-only"])
         {
             PlacementChecks.Run();

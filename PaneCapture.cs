@@ -37,7 +37,7 @@ internal sealed class PaneCapture : IDisposable
     public TimeSpan? CaptureTimestamp { get; private set; }
     public long LastDequeuedAt { get; private set; }
 
-    public PaneCapture(PaneLayout layout, IDirect3DDevice captureDevice, ID3D11Device device, Action signal, TimeSpan? outputInterval, bool captureCursor, bool tracked = false, bool smoothCenter = false, TimeSpan? sideInterval = null, bool captureScRgb = false, bool profileSelection = false, bool allowCaptureLead = false)
+    public PaneCapture(PaneLayout layout, IDirect3DDevice captureDevice, ID3D11Device device, Action signal, TimeSpan? outputInterval, bool captureCursor, bool tracked = false, bool smoothCenter = false, TimeSpan? sideInterval = null, bool captureScRgb = false, bool profileSelection = false, bool allowCaptureLead = false, bool singleBuffer = false)
     {
         Layout = layout;
         selectionTrace = profileSelection ? new(32768) : null;
@@ -75,7 +75,7 @@ internal sealed class PaneCapture : IDisposable
             if (layout.Scales || tracked)
                 ScaledView = device.CreateShaderResourceView(Image);
             var captureFormat = captureScRgb ? DirectXPixelFormat.R16G16B16A16Float : DirectXPixelFormat.B8G8R8A8UIntNormalized;
-            pool = Direct3D11CaptureFramePool.CreateFreeThreaded(captureDevice, captureFormat, retentionBudget != TimeSpan.Zero ? 3 : 2, itemSize);
+            pool = Direct3D11CaptureFramePool.CreateFreeThreaded(captureDevice, captureFormat, retentionBudget != TimeSpan.Zero ? 3 : singleBuffer ? 1 : 2, itemSize);
             try
             {
                 session = pool.CreateCaptureSession(item);

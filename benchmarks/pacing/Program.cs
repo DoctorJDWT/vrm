@@ -7,6 +7,23 @@ static void Expect(int actual, int expected, string scenario)
 }
 
 var pacing = new CenterFramePacing();
+Expect(CommitPressure.SideLimit(.927, 8.8, 0), 15, "Critical commit");
+Expect(CommitPressure.SideLimit(.81, 30, 0), 30, "Warning commit");
+Expect(CommitPressure.SideLimit(.77, 29, 15), 30, "Pressure hysteresis");
+Expect(CommitPressure.SideLimit(.68, 37, 30), 0, "Recovered commit");
+Expect(CommitPressure.SideLimit(.50, 8, 0), 0, "Small system with half its commit free");
+for (int priority = 0; priority < 6; priority++)
+{
+    var first = new HashSet<int>();
+    for (int rotation = 0; rotation < 5; rotation++)
+    {
+        var order = Enumerable.Range(0, 6).Select(slot => CenterFramePacing.ServiceIndex(slot, priority, rotation, 6)).ToArray();
+        Expect(order[0], priority, "Focused pane first");
+        Expect(order.Distinct().Count(), 6, "Every pane exactly once");
+        first.Add(order[1]);
+    }
+    Expect(first.Count, 5, "Fair rotation");
+}
 Expect((int)CenterFramePacing.SelectionPeriod(60, 120, TimeSpan.FromSeconds(1d / 60), 12000), 0,
     "Native 60 Hz capture does not wait for a second clock");
 Expect((int)CenterFramePacing.SelectionPeriod(30, 120, TimeSpan.FromSeconds(1d / 60), 12000), 400,
