@@ -2631,7 +2631,7 @@ def projection_signature(output, devices):
 
 def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pending=None, notice=None):
     primary_path = ms.PATH.with_name("physical-primary.json")
-    physical_primary = ms.load_preference(primary_path, False) is True
+    physical_primary = ms.load_preference(primary_path, not verify) is True
     previous_primary = None
 
     def configure_monitors(slots, profile):
@@ -2692,6 +2692,8 @@ def run_layout(output, heads, verify=False, on_ready=None, *, roles=None, pendin
                     on_ready(devices["Center"])
             request = run_preview(devices, output, verify, settings, layout_notice, capacity, reopen,
                                   layout_ready if not verify and (on_ready or rollback or previous_primary is not None) else None)
+            if previous_primary is not None and request in ('recover-display', 'resume-workspace'):
+                raise PreviewStartupError('Display changed before the new primary presented a frame.')
             if (request == 'recover-display' and signature is not None and not rollback and not pending
                     and signature == projection_signature(output, devices)):
                 print('Display layout unchanged; reconnecting projection without detaching monitors.', flush=True)

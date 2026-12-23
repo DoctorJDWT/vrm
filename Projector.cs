@@ -10,6 +10,8 @@ internal sealed class Projector : Form
     private const int PointerHotkey = 2;
     private const int NativePointerHotkey = 3;
     private const int SettingsHotkey = 4;
+    private const int ShellHotkey = 5;
+    private bool shellRegistered;
     internal const int RestartWorkspaceExitCode = 2;
     private const int PowerBroadcast = 0x0218;
     private const int PowerSuspend = 0x0004;
@@ -135,7 +137,7 @@ internal sealed class Projector : Form
             escapeRegistered = DesktopInput.RegisterHotKey(Handle, EscapeHotkey, controlAltNoRepeat, (uint)Keys.F12);
             if (!escapeRegistered)
                 throw new InvalidOperationException("Ctrl+Alt+F12 is already in use. The projector will close.");
-            if (splitPointer is null && zones == null)
+            if (zones == null)
             {
                 pointerRegistered = DesktopInput.RegisterHotKey(Handle, PointerHotkey, controlAltNoRepeat, (uint)Keys.F10);
                 if (routesPointerWithinOutput && !mirrorsOutput && pointerRegistered)
@@ -167,7 +169,12 @@ internal sealed class Projector : Form
             rendering = true;
             try
             {
-                splitPointer?.Start(Handle);
+                if (splitPointer != null)
+                {
+                    shellRegistered = DesktopInput.RegisterHotKey(Handle, ShellHotkey, controlAltNoRepeat, (uint)Keys.F7);
+                    if (!shellRegistered) Console.Error.WriteLine("Ctrl+Alt+F7 unavailable; physical desktop toggle disabled.");
+                    splitPointer.Start(Handle, output.Primary, shellRegistered);
+                }
                 projectedPointer?.Start();
                 workspacePlacement?.Start();
                 if (tracked && Environment.GetEnvironmentVariable("VRM_SETTINGS_EVENT") is string eventName)
@@ -233,7 +240,7 @@ internal sealed class Projector : Form
 
     private void Render(nint window, Size size)
     {
-        ProjectionPose? latestPose = null;
+        var latestPose = new PoseMailbox();
         bool trackerEnded = false;
         if (tracked)
         {
@@ -252,10 +259,7 @@ internal sealed class Projector : Form
                         input.ReadExactly(MemoryMarshal.AsBytes(pose.AsSpan()));
                         if (scenePose)
                             input.ReadExactly(MemoryMarshal.AsBytes(MemoryMarshal.CreateSpan(ref viewer, 1)));
-                        var previous = Volatile.Read(ref latestPose);
-                        var next = ProjectionPose.Select(previous, ref pose, viewer);
-                        if (ReferenceEquals(previous, next)) continue;
-                        Volatile.Write(ref latestPose, next);
+                        if (!latestPose.Publish(ref pose, viewer)) continue;
                         Volatile.Read(ref activeRenderer)?.Signal();
                     }
                 }
@@ -286,7 +290,7 @@ internal sealed class Projector : Form
                 try
                 {
                     renderer.Run(window, size, output.DeviceName, layouts, seconds, stop.Token, tracked, splitPointer,
-                        () => showFps, () => cameraHideHint, () => Volatile.Read(ref latestPose),
+                        () => showFps, () => cameraHideHint, latestPose.Read,
                         () => Volatile.Read(ref trackerEnded), displayChanged, firstPresent);
                 }
                 finally
@@ -294,7 +298,7 @@ internal sealed class Projector : Form
                     Volatile.Write(ref activeRenderer, null);
                     RemoveWindowProperty(window, PerformanceStatusProperty);
                 }
-            }, power: power);
+            }, power: power, desktopAvailable: NativeShell.DesktopAvailable);
 
         BeginInvoke(() =>
         {
@@ -452,7 +456,7 @@ internal sealed class Projector : Form
         if (nativePointer is not { } current)
             return;
         nativePointer = null;
-        if (DesktopInput.ReadPointerClip() is Rectangle clip && current.Source.Contains(clip))
+        if (DesktopInput.ReadPointerClip() == current.Source)
             DesktopInput.SetPointerClip(null);
         DesktopInput.SetCursorPos(current.ReturnPoint.X, current.ReturnPoint.Y);
     }
@@ -692,8 +696,18 @@ internal sealed class Projector : Form
                 Close();
             if (message.WParam == SettingsHotkey && settingsRegistered)
                 OpenSettings();
+            if (message.WParam == ShellHotkey && shellRegistered)
+            {
+                splitPointer?.ToggleShell();
+                return;
+            }
             if (message.WParam == PointerHotkey)
             {
+                if (splitPointer != null)
+                {
+                    splitPointer.RecoverPointer(forceCenter: true);
+                    return;
+                }
                 if (nativePointer.HasValue)
                 {
                     LeaveNativePointer();
@@ -763,6 +777,8 @@ internal sealed class Projector : Form
             DesktopInput.UnregisterHotKey(Handle, PointerHotkey);
         if (nativePointerRegistered)
             DesktopInput.UnregisterHotKey(Handle, NativePointerHotkey);
+        if (shellRegistered)
+            DesktopInput.UnregisterHotKey(Handle, ShellHotkey);
         if (settingsRegistered)
             DesktopInput.UnregisterHotKey(Handle, SettingsHotkey);
         base.OnFormClosed(e);

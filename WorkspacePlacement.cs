@@ -125,6 +125,7 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
         const int toolWindow = 0x80, noActivate = 0x08000000;
         ex = GetWindowLong(window, -20);
         if ((ex & (toolWindow | noActivate)) != 0 || window == GetShellWindow()) return false;
+        if (NativeShell.IsFlyout(window) || SnippingControls.IsCaptureSurface(window)) return false;
         if (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) == 0 && cloaked != 0) return false;
         var gui = new GuiThreadInfo { Size = Marshal.SizeOf<GuiThreadInfo>() };
         if (GetGUIThreadInfo(thread, ref gui) && (gui.Flags & 2) != 0) return false;

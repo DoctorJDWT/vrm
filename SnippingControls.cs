@@ -6,7 +6,9 @@ namespace Vrm;
 internal sealed class SnippingControls : IDisposable
 {
     private const string OverlayClass = "SnipOverlayRootWindow";
-    private const uint ShowAboveWithoutActivation = 0x0013; // NOMOVE | NOSIZE | NOACTIVATE
+    private const uint ReorderOnly = 0x4013;
+    private uint owner;
+    private long lastSurface;
     private readonly nint projector;
     private readonly Rectangle output;
     private readonly Func<bool> projecting;
@@ -26,32 +28,68 @@ internal sealed class SnippingControls : IDisposable
 
     private void Update(object? sender, EventArgs args)
     {
-        nint overlay = FindWindow(OverlayClass, null);
-        bool wasActive = Active;
-        Active = overlay != 0 && IsWindowVisible(overlay);
-        if (!Active)
-        {
-            if (wasActive) ended();
-            return;
-        }
-        if (!projecting()) return;
-
-        // Each virtual display has its own native dimmer and selection surface. Keep
-        // the physical dimmer behind the projector so those surfaces stay visible.
-        GetWindowThreadProcessId(overlay, out uint process);
-        bool covered = false;
+        nint overlay = 0;
+        while ((overlay = FindWindowEx(0, overlay, OverlayClass, null)) != 0 && !Visible(overlay)) { }
+        if (overlay == 0 && !Active) return;
+        if (overlay != 0) GetWindowThreadProcessId(overlay, out owner);
+        bool above = true, toolbar = false;
+        nint dimmer = 0, obscuredToolbar = 0;
         EnumWindows((window, _) =>
         {
-            if (window == projector) return false;
-            GetWindowThreadProcessId(window, out uint owner);
-            if (owner != process || window == overlay || !IsWindowVisible(window) ||
-                !GetWindowRect(window, out var rect) ||
-                Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom) != output) return true;
-            var name = new StringBuilder(32);
-            covered = GetClassName(window, name, name.Capacity) != 0 && name.ToString() == "XamlWindow";
-            return !covered;
+            if (window == projector) above = false;
+            GetWindowThreadProcessId(window, out uint process);
+            if (process != owner || !Visible(window) || !GetWindowRect(window, out var rect)) return true;
+            var bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            var name = new StringBuilder(128);
+            GetClassName(window, name, name.Capacity);
+            if (overlay != 0 && above && bounds == output && name.ToString() == "XamlWindow")
+                dimmer = window;
+            if (IsToolbar(name.ToString(), bounds))
+            {
+                toolbar = true;
+                if (!above && output.Contains(bounds)) obscuredToolbar = window;
+            }
+            return true;
         }, 0);
-        if (covered) SetWindowPos(projector, -1, 0, 0, 0, 0, ShowAboveWithoutActivation);
+        long now = Environment.TickCount64;
+        if (overlay != 0 || toolbar) lastSurface = now;
+        bool wasActive = Active;
+        Active = KeepSession(overlay != 0, toolbar, now - lastSurface);
+        if (wasActive != Active)
+            Console.WriteLine(Active ? "Native capture started." : "Native capture ended.");
+        if (wasActive && !Active) ended();
+        if (dimmer != 0 && projecting())
+            SetWindowPos(dimmer, projector, 0, 0, 0, 0, ReorderOnly);
+        if (obscuredToolbar != 0 && projecting())
+            SetWindowPos(obscuredToolbar, -1, 0, 0, 0, 0, ReorderOnly);
+    }
+
+    internal static bool KeepSession(bool selection, bool toolbar, long elapsed) =>
+        selection || toolbar || elapsed < 1500;
+
+    internal static bool IsToolbar(string name, Rectangle bounds) =>
+        (name is "XamlWindow" or "Microsoft.UI.Content.DesktopChildSiteBridge" or "WinUIDesktopWin32WindowClass" ||
+            name.Contains("Toolbar", StringComparison.OrdinalIgnoreCase)) &&
+        bounds.Height is >= 20 and <= 320 && bounds.Width >= 2 * bounds.Height;
+
+    private static bool Visible(nint window) => IsWindowVisible(window) &&
+        (DwmGetWindowAttribute(window, 14, out int cloaked, sizeof(int)) != 0 || cloaked == 0);
+
+    internal static bool IsCaptureSurface(nint window)
+    {
+        var name = new StringBuilder(128);
+        GetClassName(window, name, name.Capacity);
+        if (name.ToString() == OverlayClass) return true;
+        if (name.ToString() != "XamlWindow" && !name.ToString().Contains("Toolbar", StringComparison.OrdinalIgnoreCase))
+            return false;
+        GetWindowThreadProcessId(window, out uint owner);
+        nint root = 0;
+        while ((root = FindWindowEx(0, root, OverlayClass, null)) != 0)
+        {
+            GetWindowThreadProcessId(root, out uint process);
+            if (process == owner) return true;
+        }
+        return false;
     }
 
     public void Dispose() => timer.Dispose();
@@ -62,7 +100,9 @@ internal sealed class SnippingControls : IDisposable
     private struct NativeRect { public int Left, Top, Right, Bottom; }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint FindWindow(string className, string? title);
+    private static extern nint FindWindowEx(nint parent, nint after, string className, string? title);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(nint window);
     [DllImport("user32.dll")]

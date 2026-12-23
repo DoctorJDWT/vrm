@@ -20,9 +20,11 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
     private MouseButtons restorePressed;
     private Point panePointer;
     private Rectangle? previousClip;
-    private bool waitingForPane;
+    private readonly System.Windows.Forms.Timer recoveryTimer = new() { Interval = 500 };
     private bool editing;
     private SnippingControls? snipping;
+    private NativeShell? shell;
+    private bool HandedOff => snipping?.Active == true || shell?.Active == true;
     private float[]? presentedPose;
     // The mouse hook builds seam geometry only when a move attempts to leave a pane.
     private PointerProjection? crossingProjection;
@@ -43,7 +45,7 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
 
     public bool Hide()
     {
-        if (hidden || editing || snipping?.Active == true) return false;
+        if (hidden || editing || HandedOff) return false;
         restorePressed = MouseButtons.None;
         panePointer = Cursor.Position;
         previousClip = DesktopInput.ReadPointerClip();
@@ -106,18 +108,23 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
             if (revealOnKey && revealKey is null && (message == keyDown || message == systemKeyDown) &&
                 (GetAsyncKeyState((int)key) & 0x8000) == 0)
             {
-                revealKey = key;
                 queueKeyboardReveal();
+                if (ForwardWakeKey((Keys)key) || GetAsyncKeyState((int)Keys.LWin) < 0 ||
+                    GetAsyncKeyState((int)Keys.RWin) < 0) return CallNextHookEx(0, code, message, data);
+                revealKey = key;
                 return 1;
             }
         }
         return CallNextHookEx(0, code, message, data);
     }
 
+    internal static bool ForwardWakeKey(Keys key) => key is Keys.LWin or Keys.RWin or Keys.PrintScreen or
+        Keys.LShiftKey or Keys.RShiftKey or Keys.LControlKey or Keys.RControlKey or Keys.LMenu or Keys.RMenu;
+
     public bool SetEditing(bool enable)
     {
         if (enable == editing) return true;
-        if (hidden) return false;
+        if (hidden || (enable && HandedOff)) return false;
         if (enable)
         {
             panePointer = Cursor.Position;
@@ -138,7 +145,12 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
         return true;
     }
 
-    public void Start(nint projector)
+    public void ToggleShell()
+    {
+        if (!editing && !hidden) shell?.Toggle(snipping?.Active == true);
+    }
+
+    public void Start(nint projector, bool physicalPrimary, bool canToggle)
     {
         var source = panes[0].Source;
         returnPoint = Cursor.Position;
@@ -146,14 +158,35 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
             returnPoint = output.Location + output.Size / 2;
         var target = source.Location + source.Size / 2;
         DesktopInput.SetCursorPos(target.X, target.Y);
-        waitingForPane = !source.Contains(Cursor.Position);
-
         InstallHook();
-        snipping = new SnippingControls(projector, output, () => !editing && !hidden, () =>
+        recoveryTimer.Tick += (_, _) => RecoverPointer();
+        recoveryTimer.Start();
+        shell = new NativeShell(projector, output, source, physicalPrimary, canToggle,
+            () => !editing && !hidden && snipping?.Active != true);
+        snipping = new SnippingControls(projector, output, () => !editing && !hidden && !shell.Active, () =>
         {
+            shell.EndCapture();
             if (editing || hidden) DesktopInput.SetPointerClip(output);
             SnippingEnded?.Invoke();
         });
+    }
+
+    public void RecoverPointer(bool forceCenter = false)
+    {
+        if (hook == 0 || editing || hidden || HandedOff ||
+            Control.MouseButtons != MouseButtons.None || !GetCursorPos(out var current)) return;
+        if (!forceCenter && !output.Contains(current)) return;
+        if (DesktopInput.ReadPointerClip() is not Rectangle clip) return;
+        if (RecoveryTarget(panes[0].Source, clip) is Point target &&
+            DesktopInput.SetCursorPos(target.X, target.Y))
+            Console.WriteLine($"Returned pointer from {current} to {target}.");
+    }
+
+    internal static Point? RecoveryTarget(Rectangle center, Rectangle clip)
+    {
+        var allowed = Rectangle.Intersect(center, clip);
+        if (allowed.Width <= 0 || allowed.Height <= 0) return null;
+        return allowed.Location + allowed.Size / 2;
     }
 
     private void InstallHook()
@@ -170,6 +203,8 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
 
     private unsafe nint HandleMouse(int code, nint message, nint data)
     {
+        if (shell?.Active == true || (snipping?.Active == true && !hidden))
+            return CallNextHookEx(0, code, message, data);
         if (code >= 0 && hidden)
         {
             if (message == MouseMove && output.Contains(*(Point*)data))
@@ -195,11 +230,6 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
         {
             Point point = *(Point*)data;
             int destination = PaneAt(point);
-            if (waitingForPane)
-            {
-                if (destination < 0) return CallNextHookEx(0, code, message, data);
-                waitingForPane = false;
-            }
             var pose = Volatile.Read(ref presentedPose);
             if (destination < 0 || (pose != null && !manualPositions[destination]))
             {
@@ -229,7 +259,6 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
                     return 1;
                 }
             }
-            if (destination < 0) return 1;
         }
         return CallNextHookEx(0, code, message, data);
     }
@@ -244,6 +273,8 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
 
     public void Dispose()
     {
+        recoveryTimer.Dispose();
+        shell?.Dispose();
         revealOnKey = false;
         RemoveKeyboardHook();
         snipping?.Dispose();
@@ -254,6 +285,9 @@ internal sealed class SplitPointer(Rectangle output, IReadOnlyList<PaneLayout> p
         hook = 0;
         DesktopInput.SetCursorPos(returnPoint.X, returnPoint.Y);
     }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out Point point);
 
     private delegate nint HookCallback(int code, nint message, nint data);
 

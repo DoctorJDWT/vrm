@@ -38,9 +38,19 @@ If your display and virtual Center support a faster refresh rate at their curren
 
 ## GPU failures and administrator prompts
 
+In Monitor mode, VRM returns an escaped pointer from the physical projector to Center when no mouse button is down. Press **Ctrl+Alt+F10** to recenter manually. Recovery pauses while monitors are hidden, while editing or snipping, and when another app confines the cursor outside Center.
+
 If Windows dims the screen but the administrator prompt is invisible, press **Esc** to cancel. In Monitor mode, open **Settings → Help & recovery → Desktop recovery** and turn on **Keep physical display primary for UAC**. VRM briefly restarts projection and remembers the choice after the first frame. This keeps the physical display at the Windows desktop origin without changing saved pane positions or UAC security settings.
 
 Windows may move the taskbar or launch games on the physical display. While this option is enabled, press **Ctrl+Alt+F8** to open Settings even if the tray is hidden. Turn the switch off to make Center primary again. If a prompt still isn't visible, cancel it, press **Ctrl+Alt+F12**, wait for the physical desktop to return, and retry there. Do not approve an unseen prompt.
+
+New Monitor sessions without a saved preference default to physical primary. Existing choices win. The secure desktop stays under Windows control; VRM waits for desktop access before retrying a failed projection. It never approves or reproduces an elevation prompt.
+
+With physical primary, click the live notification-area preview on Center to reach the physical taskbar, then click the actual Windows Wi-Fi or volume control. Move away after closing the flyout to return. **Ctrl+Alt+F7** toggles the physical desktop manually and works even when Explorer cannot supply a preview. Both features require that shortcut to be available. If another app locks the pointer to its window, release it first.
+
+Use **Win+Shift+S** for a native snip or **Win+Shift+R** for recording. During capture, **Ctrl+Alt+F7** switches pointer confinement to the physical output and back without lowering projection. Use the Windows toolbar to start, pause, stop or cancel. VRM does not draw its own toolbar. Check the selected region before recording; the physical projection can include multiple desktops.
+
+Monitor mode samples Windows committed memory once per second. Under pressure, non-priority side panes are limited to 30 FPS, or 15 FPS at critical pressure. Center and the focused priority pane keep their normal budgets. This reduces rendering work, not the memory reserved by other processes. Repeated Center callbacks without timestamp progress are logged, not treated as proof that a restart is safe.
 
 After the first frame, the workspace watches for completed presents or intentional idle frames. After 20 seconds without progress it logs `Projection watchdog` with the renderer PID, last stage and counters, requests close, and gives the projector five seconds before forcing it to stop. Recovery reuses the display layout when possible. Screen-off, suspend, inaccessible desktop and long supervisor pauses reset the timer. Verification runs do not use the watchdog. This detects a stuck render thread, not frozen content that is still being presented.
 

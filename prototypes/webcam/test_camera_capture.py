@@ -49,6 +49,19 @@ def abandoned_host(marker):
 
 
 class CameraProcessTests(unittest.TestCase):
+    def test_head_only_transfer_preserves_full_hand_frames(self):
+        camera = Mock()
+        camera.isOpened.return_value = True
+        frame = np.full((480, 640, 3), 31, np.uint8)
+        camera.read.return_value = True, frame
+        pipe = MagicMock()
+        pipe.recv.side_effect = [True, "small", True, False]
+        with patch("camera_capture.cv2.VideoCapture", return_value=camera):
+            camera_worker(pipe, 3)
+        reduced, full = pipe.send.call_args_list[-2:]
+        self.assertEqual(reduced.args[0].shape, (240, 320, 3))
+        self.assertIs(full.args[0], frame)
+
     def test_only_changed_format_properties_renegotiate_the_capture_graph(self):
         camera = Mock()
         camera.get.side_effect = [cv2.VideoWriter_fourcc(*"MJPG"), 640, 480, 15]

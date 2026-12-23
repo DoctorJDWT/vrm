@@ -8,6 +8,13 @@ internal sealed class CenterFramePacing
     public int Goal { get; private set; }
     public int SideRate => SideRates[tier];
 
+    public static int ServiceIndex(int slot, int priority, int rotation, int count)
+    {
+        if (slot == 0) return priority;
+        int offset = (slot - 1 + rotation) % (count - 1);
+        return offset < priority ? offset : offset + 1;
+    }
+
     public static long SelectionPeriod(int cap, int outputFps, TimeSpan captureInterval, long frequency)
     {
         if (cap <= 0 || cap >= outputFps || captureInterval.TotalSeconds * cap >= .999)
