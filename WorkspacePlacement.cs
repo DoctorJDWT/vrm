@@ -8,6 +8,10 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
     private const uint MoveWithoutActivation = 0x4214;
     private readonly Dictionary<nint, (uint Owner, WindowPlacement Placement)> moved = [];
     private readonly Dictionary<nint, (uint Owner, Screen Screen)> lastPane = [];
+    private readonly PlacementSafety safety = new();
+    private readonly System.Windows.Forms.Timer dispatch = new() { Interval = 75 };
+    private Control? pump;
+    private Thread? worker;
     private WinEventCallback? callback;
     private nint showHook, locationHook, foregroundHook, dragEndHook, destroyHook;
     private readonly string? wallpaperTitle = Environment.GetEnvironmentVariable("VRM_WALLPAPER_WINDOW");
@@ -18,6 +22,26 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
     private bool frozen;
 
     public void Start()
+    {
+        var started = new TaskCompletionSource<Control>();
+        worker = new Thread(() =>
+        {
+            try
+            {
+                using var control = new Control();
+                _ = control.Handle;
+                control.BeginInvoke(() => started.SetResult(control));
+                Application.Run();
+            }
+            catch (Exception error) when (started.TrySetException(error)) { }
+        }) { IsBackground = true, Name = "Workspace placement" };
+        worker.SetApartmentState(ApartmentState.STA);
+        worker.Start();
+        pump = started.Task.GetAwaiter().GetResult();
+        pump.BeginInvoke(StartHooks);
+    }
+
+    private void StartHooks()
     {
         callback = OnWindowEvent;
         const uint skipOwnProcess = 2;
@@ -32,8 +56,10 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
             fallback.Tick += (_, _) => Scan();
             fallback.Start();
         }
+        dispatch.Tick += (_, _) => Dispatch();
+        dispatch.Start();
         Scan();
-        history = WorkspaceWindowHistory.Start(panes, RememberableWindow);
+        history = WorkspaceWindowHistory.Start(panes, RememberableWindow, safety);
     }
 
     private void OnWindowEvent(nint hook, uint kind, nint window, int objectId, int childId, uint thread, uint time)
@@ -42,28 +68,65 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
         if (kind == 0x8001)
         {
             lastPane.Remove(window);
+            moved.Remove(window);
+            safety.Forget(window);
+            history?.Forget(window);
             return;
         }
+        if (frozen) return;
         var root = GetAncestor(window, 2);
-        if (root != 0 && (root == window || kind == 0x8002)) PlaceOnPane(root);
+        if (root != 0 && (root == window || kind == 0x8002)) Queue(root, kind == 11);
+    }
+
+    private void Queue(nint window, bool dragEnd = false)
+    {
+        if (IsWindowVisible(window) && GetWindowThreadProcessId(window, out uint owner) != 0 &&
+            owner != Environment.ProcessId && owner != hostPid)
+            safety.Queue(window, owner, Environment.TickCount64, dragEnd);
+    }
+
+    private void Dispatch()
+    {
+        if (frozen || disposed) return;
+        var due = safety.Drain(Environment.TickCount64);
+        if (due.Length == 0) return;
+        var screens = Screen.AllScreens;
+        if (!screens.Any(screen => screen.DeviceName == output.DeviceName && screen.Bounds == output.Bounds) ||
+            panes.Any(pane => !screens.Any(screen => screen.DeviceName == pane.Screen.DeviceName &&
+            screen.Bounds == pane.Screen.Bounds && screen.Primary == pane.Screen.Primary))) return;
+        foreach (var (handle, owner) in due)
+            if (GetWindowThreadProcessId(handle, out uint current) != 0 && current == owner)
+                PlaceOnPane(handle, screens);
     }
 
     private void Scan() => EnumWindows((window, _) =>
     {
-        PlaceOnPane(window);
+        Queue(window);
         return true;
     }, 0);
 
-    private void PlaceOnPane(nint window)
+    private void PlaceOnPane(nint window, Screen[] screens)
     {
         if (frozen || !IsWindowVisible(window)) return;
         var current = Screen.FromHandle(window);
+        var placement = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
+        if (!GetWindowPlacement(window, ref placement)) return;
+        Rectangle previous = placement.Normal;
+        bool minimized = IsIconic(window), maximized = IsZoomed(window);
+        bool recovery = !PlacementSafety.Reachable(previous, screens);
         if (current.DeviceName != output.DeviceName)
         {
-            if (panes.Any(pane => pane.Screen.DeviceName == current.DeviceName) &&
-                GetWindowThreadProcessId(window, out uint pid) != 0)
-                lastPane[window] = (pid, current);
-            return;
+            if (IsBorderlessFullscreen(window, current)) return;
+            if (recovery && !minimized && !maximized && GetWindowRect(window, out var actual))
+                recovery = !screens.Any(screen => PlacementSafety.Accessible(
+                    Rectangle.FromLTRB(actual.Left, actual.Top, actual.Right, actual.Bottom), screen.WorkingArea));
+            if (!recovery)
+            {
+                if (panes.Any(pane => pane.Screen.DeviceName == current.DeviceName) &&
+                    GetWindowThreadProcessId(window, out uint pid) != 0)
+                    lastPane[window] = (pid, current);
+                return;
+            }
         }
         if (!TryGetAppWindow(window, out uint owner, out string title, out int ex)) return;
         const int appWindow = 0x40000;
@@ -79,9 +142,7 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
             var parentScreen = Screen.FromHandle(parent);
             if (panes.Any(pane => pane.Screen.DeviceName == parentScreen.DeviceName)) target = parentScreen;
         }
-        var placement = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
-        if (!GetWindowPlacement(window, ref placement))
-            return;
+        if (recovery) target = panes.FirstOrDefault(pane => pane.Screen.Primary)?.Screen ?? panes[0].Screen;
 
         // A game can create its borderless window at the virtual monitor's
         // resolution while Windows initially places it on the physical output.
@@ -89,29 +150,26 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
             IsNormalPopup(window) && GetWindowRect(window, out var rect) &&
             new Size(rect.Right - rect.Left, rect.Bottom - rect.Top) == target.Bounds.Size;
         Rectangle area = fullscreen ? target.Bounds : target.WorkingArea;
-        Rectangle previous = placement.Normal;
-        int width = fullscreen ? area.Width : Math.Min(area.Width, previous.Width);
-        int height = fullscreen ? area.Height : Math.Min(area.Height, previous.Height);
-        if (width < 1 || height < 1)
-            return;
-        int left = area.X + (area.Width - width) / 2, top = area.Y + (area.Height - height) / 2;
-        if (IsIconic(window))
+        var destination = fullscreen ? area : PlacementSafety.Center(previous, area);
+        int width = destination.Width, height = destination.Height;
+        if (width < 1 || height < 1) return;
+        int left = destination.Left, top = destination.Top;
+        if (minimized || (maximized && current.DeviceName == target.DeviceName))
         {
-            // Update the restore rectangle without bringing minimized apps to the foreground.
             int x = left - (area.Left - target.Bounds.Left), y = top - (area.Top - target.Bounds.Top);
-            if (previous == new Rectangle(x, y, width, height)) return;
+            if (previous == new Rectangle(x, y, width, height) ||
+                !safety.TryMove(window, owner, Environment.TickCount64, recovery)) return;
             var next = placement;
             next.Bounds = new NativeRect { Left = x, Top = y, Right = x + width, Bottom = y + height };
             next.Max = new Point(-1, -1);
             next.Flags |= 4;
-            if (SetWindowPlacement(window, ref next)) moved.TryAdd(window, (owner, placement));
+            if (SetWindowPlacement(window, ref next) && !recovery) moved.TryAdd(window, (owner, placement));
             return;
         }
-        bool maximized = IsZoomed(window);
-        if (maximized)
-            ShowWindowAsync(window, 9);
+        if (!safety.TryMove(window, owner, Environment.TickCount64, recovery)) return;
+        if (maximized && !ShowWindowAsync(window, 9)) return;
         if (SetWindowPos(window, 0, left, top,
-            width, height, MoveWithoutActivation))
+            width, height, MoveWithoutActivation) && !recovery)
             moved.TryAdd(window, (owner, placement));
         if (maximized) ShowWindowAsync(window, 3);
     }
@@ -158,6 +216,7 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
     internal static void RestoreMovedWindow(nint window, uint owner, WindowPlacement saved, IReadOnlyList<PaneLayout> panes)
     {
         if (GetWindowThreadProcessId(window, out uint currentOwner) == 0 || currentOwner != owner ||
+            !PlacementSafety.Reachable(saved.Normal, Screen.AllScreens) ||
             !panes.Any(pane => pane.Screen.DeviceName == Screen.FromHandle(window).DeviceName))
             return;
         saved.Flags |= 4; // WPF_ASYNCWINDOWPLACEMENT
@@ -171,8 +230,10 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
 
     internal bool Freeze()
     {
+        if (pump?.InvokeRequired == true) return pump.Invoke(Freeze);
         if (disposed || frozen) return false;
         frozen = true;
+        safety.Clear();
         fallback?.Stop();
         history?.Freeze();
         return true;
@@ -180,16 +241,34 @@ internal sealed class WorkspacePlacement(Screen output, IReadOnlyList<PaneLayout
 
     internal void ResumeAfterCanceledShutdown()
     {
+        if (pump?.InvokeRequired == true)
+        {
+            pump.Invoke(ResumeAfterCanceledShutdown);
+            return;
+        }
         if (disposed) return;
         frozen = false;
         history?.ResumeAfterCanceledShutdown();
         fallback?.Start();
+        Scan();
     }
 
     public void Dispose()
     {
+        if (pump?.InvokeRequired == true)
+        {
+            pump.Invoke(() =>
+            {
+                Dispose();
+                Application.ExitThread();
+            });
+            worker!.Join();
+            pump = null;
+            return;
+        }
         if (disposed) return;
         disposed = true;
+        dispatch.Dispose();
         fallback?.Dispose();
         history?.Dispose();
         if (foregroundHook != 0) UnhookWinEvent(foregroundHook);
