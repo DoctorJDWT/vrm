@@ -9,6 +9,7 @@ internal static class PlacementChecks
 {
     public static void Run()
     {
+        CheckPlacementSafety();
         nint desktop = CreateDesktop($"VRM-Placement-{Guid.NewGuid():N}", 0, 0, 0, 0x10000000, 0);
         if (desktop == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
         Exception failure = null;
@@ -21,6 +22,8 @@ internal static class PlacementChecks
                 CheckFullscreenRestore();
                 CheckFullscreenMonitorChoice();
                 CheckPlacementSave();
+                CheckStaleHistory();
+                CheckMinimizedHistory();
                 CheckFrozenPlacement();
                 CheckHeldButtons();
             }
@@ -35,6 +38,99 @@ internal static class PlacementChecks
         finally { CloseDesktop(desktop); }
         if (failure != null) throw new InvalidOperationException("Private desktop placement check failed", failure);
         Console.WriteLine("Private-desktop restore, owner guard, rejected placement, cross-pane drag and canceled presses passed.");
+    }
+
+    private static void CheckPlacementSafety()
+    {
+        var primary = new Rectangle(0, 0, 1920, 1032);
+        var right = new Rectangle(3840, -989, 1080, 1920);
+        var farRight = new Rectangle(4920, -989, 1080, 1920);
+        var stale = new Rectangle(4582, -1454, 512, 601);
+        if (!right.IntersectsWith(stale) || !farRight.IntersectsWith(stale) ||
+            new[] { primary, right, farRight }.Any(area => PlacementSafety.Accessible(stale, area)) ||
+            PlacementSafety.Center(stale, primary) != new Rectangle(704, 215, 512, 601))
+            throw new InvalidOperationException("An unreachable title bar was mistaken for a usable window.");
+        if (!PlacementSafety.Accessible(new(478, 0, 480, 600), new(Point.Empty, farRight.Size)) ||
+            !PlacementSafety.Accessible(new(5398, -989, 480, 600), farRight) ||
+            !PlacementSafety.Accessible(new(-1910, -900, 640, 480), new(-1920, -960, 1920, 1080)) ||
+            !PlacementSafety.Accessible(new(-8, -8, 1936, 1048), primary) ||
+            PlacementSafety.Accessible(new(int.MaxValue - 1, 0, 640, 480), primary))
+            throw new InvalidOperationException("Placement validation lost valid negative coordinates or overflowed.");
+
+        var safety = new PlacementSafety();
+        for (int tick = 0; tick < 1500; tick++) safety.Queue(1, 10, tick);
+        if (safety.TryMove(1, 10, 599) || safety.Drain(1499).Length != 0 ||
+            safety.Drain(1500).Length != 1 || safety.Drain(1500).Length != 0)
+            throw new InvalidOperationException("Startup events were not coalesced with a bounded delay.");
+        int attempts = 0;
+        for (int tick = 1500; tick < 20000; tick++)
+        {
+            if (safety.TryMove(1, 10, tick)) attempts++;
+            if (safety.TryMove(1, 10, tick)) throw new InvalidOperationException("Duplicate move admitted.");
+        }
+        if (attempts != 4) throw new InvalidOperationException($"Storm admitted {attempts} moves.");
+        safety.Queue(1, 10, 20000, dragEnd: true);
+        if (!safety.KeepCurrent(1, 10) || !safety.TryMove(1, 10, 20100) ||
+            safety.Ready(1, 11, 20101) || safety.KeepCurrent(1, 11))
+            throw new InvalidOperationException("Drag intent or handle reuse was ignored.");
+        safety.Forget(1);
+        if (safety.Ready(1, 11, 22000) || !safety.TryMove(1, 11, 22600, recovery: true) ||
+            !safety.KeepCurrent(1, 11)) throw new InvalidOperationException("History could undo recovery.");
+        Console.WriteLine("Placement geometry, startup coalescing, shared retry budget and drag guards passed.");
+    }
+
+    private static void CheckStaleHistory()
+    {
+        var folder = Directory.CreateTempSubdirectory("VRM-stale-check-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "history.json");
+            var screen = Screen.PrimaryScreen!;
+            using var form = new Form { StartPosition = FormStartPosition.Manual,
+                Bounds = new Rectangle(screen.WorkingArea.Location, new Size(460, 320)) };
+            form.Show();
+            nint handle = form.Handle;
+            WorkspaceWindowHistory OpenHistory() => new(new() { ["Center"] = screen },
+                hwnd => hwnd == handle ? ((uint)Environment.ProcessId, "Stale probe") : null, path, File.Create);
+            using (var history = OpenHistory()) PumpUntil(() => File.Exists(path));
+            var snapshot = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path));
+            snapshot[0]["Y"] = -1454;
+            snapshot[0]["Maximized"] = true;
+            File.WriteAllText(path, snapshot.ToJsonString());
+            var expected = Read(handle).Normal;
+            using var restored = OpenHistory();
+            PumpUntil(() => !File.ReadAllText(path).Contains("-1454"));
+            if (Read(handle).Normal != expected || IsZoomed(handle))
+                throw new InvalidOperationException("Stale history overrode an accessible window.");
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private static void CheckMinimizedHistory()
+    {
+        var folder = Directory.CreateTempSubdirectory("VRM-minimized-check-");
+        try
+        {
+            string path = Path.Combine(folder.FullName, "history.json");
+            var screen = Screen.PrimaryScreen!;
+            using var form = new Form { StartPosition = FormStartPosition.Manual,
+                Bounds = new Rectangle(screen.WorkingArea.X + 50, screen.WorkingArea.Y + 40, 460, 320) };
+            form.Show();
+            nint handle = form.Handle;
+            WorkspaceWindowHistory OpenHistory() => new(new() { ["Center"] = screen },
+                hwnd => hwnd == handle ? ((uint)Environment.ProcessId, "Minimized probe") : null, path, File.Create);
+            var expected = Read(handle).Normal;
+            form.WindowState = FormWindowState.Maximized;
+            using (var history = OpenHistory()) PumpUntil(() => File.Exists(path));
+            form.WindowState = FormWindowState.Normal;
+            form.Bounds = new Rectangle(screen.WorkingArea.Location, new Size(320, 240));
+            form.WindowState = FormWindowState.Minimized;
+            using var restored = OpenHistory();
+            PumpUntil(() => Read(handle).Normal == expected);
+            if (form.WindowState != FormWindowState.Minimized || (Read(handle).Flags & 2) == 0)
+                throw new InvalidOperationException("Minimized restore lost its maximized state or activated the window.");
+        }
+        finally { folder.Delete(recursive: true); }
     }
 
     private static void CheckPlacementSave()
@@ -303,6 +399,14 @@ internal static class PlacementChecks
         RestoreMovedWindow(hwnd, owner + 1, saved, panes);
         if (Read(hwnd).Normal != moved.Normal)
             throw new InvalidOperationException("A reassigned window was restored across the owner boundary");
+
+        var stale = saved;
+        int above = Screen.AllScreens.Min(display => display.Bounds.Top) - 1000;
+        stale.Bounds.Top = above;
+        stale.Bounds.Bottom = above + 320;
+        RestoreMovedWindow(hwnd, owner, stale, panes);
+        if (Read(hwnd).Normal != moved.Normal)
+            throw new InvalidOperationException("Shutdown replayed an inaccessible restore rectangle.");
 
         form.WindowState = FormWindowState.Maximized;
         Application.DoEvents();

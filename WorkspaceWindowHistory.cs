@@ -21,6 +21,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
     private readonly Dictionary<nint, (uint Pid, string App, string Title, string TitleHash)> identities = [];
     private readonly Dictionary<nint, (uint Pid, Guid Id)> attached = [];
     private readonly Dictionary<nint, PendingMove> pending = [];
+    private readonly PlacementSafety safety;
     private readonly string historyPath;
     private readonly Func<string, FileStream> createFile;
     private Task<bool>? pendingWrite;
@@ -35,7 +36,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
     private sealed record PendingMove(SavedWindow Target, int Attempts, SavedWindow? LastObserved = null);
 
     public static WorkspaceWindowHistory? Start(IReadOnlyList<PaneLayout> panes,
-        Func<nint, (uint Pid, string Title)?> identify)
+        Func<nint, (uint Pid, string Title)?> identify, PlacementSafety safety)
     {
         if (Environment.GetEnvironmentVariable("VRM_WINDOW_MONITORS") is not { Length: > 0 } mapping)
             return null;
@@ -54,12 +55,13 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         var screens = panes.ToDictionary(pane => pane.Screen.DeviceName, pane => pane.Screen, StringComparer.OrdinalIgnoreCase);
         var monitors = devices.Where(pair => screens.ContainsKey(pair.Value))
             .ToDictionary(pair => pair.Key, pair => screens[pair.Value]);
-        return monitors.Count == 0 ? null : new WorkspaceWindowHistory(monitors, identify, HistoryPath, File.Create);
+        return monitors.Count == 0 ? null : new WorkspaceWindowHistory(monitors, identify, HistoryPath, File.Create, safety);
     }
 
     internal WorkspaceWindowHistory(Dictionary<string, Screen> monitors, Func<nint, (uint Pid, string Title)?> identify,
-        string historyPath, Func<string, FileStream> createFile)
+        string historyPath, Func<string, FileStream> createFile, PlacementSafety? safety = null)
     {
+        this.safety = safety ?? new();
         this.monitors = monitors;
         this.identify = identify;
         this.historyPath = historyPath;
@@ -87,6 +89,14 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         timer.Start();
     }
 
+    internal void Forget(nint handle)
+    {
+        identities.Remove(handle);
+        attached.Remove(handle);
+        pending.Remove(handle);
+        safety.Forget(handle);
+    }
+
     private void Scan(bool restoreNewWindows)
     {
         if (frozen) return;
@@ -98,11 +108,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
             return;
 
         foreach (nint handle in identities.Keys.Where(handle => !IsWindow(handle)).ToArray())
-        {
-            identities.Remove(handle);
-            attached.Remove(handle);
-            pending.Remove(handle);
-        }
+            Forget(handle);
 
         var windows = new List<OpenWindow>();
         EnumWindows((handle, _) =>
@@ -115,6 +121,8 @@ internal sealed class WorkspaceWindowHistory : IDisposable
             // MonitorFromWindow uses pre-minimize bounds, which can survive a change to the restore rectangle.
             var screen = IsMinimized(placement) ? Screen.FromRectangle(placement.Normal) : Screen.FromHandle(handle);
             if (!roles.TryGetValue(screen.DeviceName, out string? role))
+                return true;
+            if (!PlacementSafety.Reachable(placement.Normal, active.Values))
                 return true;
             if (!identities.TryGetValue(handle, out var identity) || identity.Pid != info.Pid)
             {
@@ -154,7 +162,8 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         var claimed = attached.Values.Select(match => match.Id).ToHashSet();
         foreach (var window in windows)
         {
-            if (attached.ContainsKey(window.Handle) || liveTitles[(window.App, window.Title)].Count() != 1)
+            if (!safety.Ready(window.Handle, window.Pid, Environment.TickCount64) ||
+                attached.ContainsKey(window.Handle) || liveTitles[(window.App, window.Title)].Count() != 1)
                 continue;
             var exact = savedTitles[(window.App, window.Title)];
             if (exact.Skip(1).Any())
@@ -168,12 +177,20 @@ internal sealed class WorkspaceWindowHistory : IDisposable
                 continue;
             var id = prior?.Id ?? Guid.NewGuid();
             attached[window.Handle] = (window.Pid, id);
-            if (prior is null || (!prior.RestoreRole && HasChosenFullscreenMonitor(window, prior)))
+            if (prior is null || safety.KeepCurrent(window.Handle, window.Pid) ||
+                (!prior.RestoreRole && HasChosenFullscreenMonitor(window, prior)))
                 Remember(window, id);
             else if (monitors.TryGetValue(prior.Role, out var target) &&
                 Capture(window, id) with { Title = prior.Title, RestoreRole = prior.RestoreRole } != prior)
             {
-                Restore(window, prior, target);
+                if (!PlacementSafety.Accessible(new(prior.X, prior.Y, prior.Width, prior.Height),
+                    new Rectangle(Point.Empty, target.WorkingArea.Size)))
+                {
+                    Remember(window, id);
+                    continue;
+                }
+                if (safety.TryMove(window.Handle, window.Pid, Environment.TickCount64))
+                    Restore(window, prior, target);
                 pending[window.Handle] = new(prior, 1);
             }
         }
@@ -184,7 +201,8 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         if (!pending.TryGetValue(window.Handle, out var move))
             return true;
         var observed = Capture(window, move.Target.Id) with { Title = move.Target.Title };
-        if ((!move.Target.RestoreRole && HasChosenFullscreenMonitor(window, move.Target)) ||
+        if (safety.KeepCurrent(window.Handle, window.Pid) ||
+            (!move.Target.RestoreRole && HasChosenFullscreenMonitor(window, move.Target)) ||
             (observed.Role == move.Target.Role && observed.Maximized == move.Target.Maximized) ||
             (move.LastObserved is not null && observed != move.LastObserved))
         {
@@ -195,7 +213,8 @@ internal sealed class WorkspaceWindowHistory : IDisposable
             return false;
         if (move.Attempts < 4)
         {
-            Restore(window, move.Target, monitors[move.Target.Role]);
+            if (safety.TryMove(window.Handle, window.Pid, Environment.TickCount64))
+                Restore(window, move.Target, monitors[move.Target.Role]);
             pending[window.Handle] = move with { Attempts = move.Attempts + 1 };
         }
         else
@@ -271,7 +290,6 @@ internal sealed class WorkspaceWindowHistory : IDisposable
 
     private static string? AppIdentity(uint pid)
     {
-        // This runs on the thread that receives low-level mouse and keyboard hooks.
         // Module enumeration can sleep and retry on protected game processes.
         const uint queryLimitedInformation = 0x1000;
         using var process = OpenProcess(queryLimitedInformation, false, pid);
@@ -296,7 +314,7 @@ internal sealed class WorkspaceWindowHistory : IDisposable
         FinishWrite();
         if (!dirty) return;
 
-        // Only the UI thread accesses saved. Records in this snapshot are immutable.
+        // Only the placement thread accesses saved. Records in this snapshot are immutable.
         var snapshot = saved.Values.ToArray();
         pendingWrite = Task.Run(() => Write(snapshot));
         dirty = false;
