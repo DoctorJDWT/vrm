@@ -106,13 +106,25 @@ def single_head_driver(path=DRIVER_SETTINGS, journal=None):
         restore_driver_count(path, journal)
 
 
-def monitor_id(name):
+def monitor_id(name, *, detached=False):
     # Inactive monitors can precede the attached target in GDI's enumeration.
+    # Only detached-source probes may use inactive IDs, and only as a veto.
+    inactive = set()
     index = 0
     while True:
-        device = win32api.EnumDisplayDevices(name, index, 1)
+        try:
+            device = win32api.EnumDisplayDevices(name, index, 1)
+        except pywintypes.error as error:
+            if not detached or error.winerror not in (0, 259):
+                raise
+            return None, inactive
+        identity = (device.DeviceID or "").strip().casefold()
         if device.StateFlags & 1:
-            return device.DeviceID.casefold()
+            if not identity:
+                raise DisplayTransitionError(f"Windows has not identified the monitor on {name}.")
+            return (identity, inactive) if detached else identity
+        if identity:
+            inactive.add(identity)
         index += 1
 
 
@@ -196,41 +208,106 @@ def _restore_physical_displays(session):
     if not path.exists():
         return
     record = json.loads(path.read_text(encoding="utf-8"))
-    devices = session.adapters()
-    groups = session.virtual_groups(devices)
-    virtual = {name for names in groups.values() for name in names}
-    names = {}
-    for device in devices:
-        if device.DeviceName in virtual:
-            continue
-        try:
-            names[monitor_id(device.DeviceName)] = device.DeviceName
-        except pywintypes.error:
-            continue
-    by_key = {device.DeviceKey: device.DeviceName for device in devices if device.DeviceName not in virtual
-              and hasattr(device, "DeviceKey")}
-    for saved in record["displays"]:
-        if saved["monitor"] not in names and saved.get("source_key") in by_key:
-            names[saved["monitor"]] = by_key[saved["source_key"]]
-    if any(saved["monitor"] not in names for saved in record["displays"]):
-        raise DisplayTransitionError("Reconnect the original physical monitors to restore your desktop arrangement.")
+    displays = record["displays"]
+    saved_by_id = {item["monitor"].strip().casefold(): item for item in displays}
+    if (len(saved_by_id) != len(displays) or "" in saved_by_id
+            or sum(bool(item["primary"]) for item in displays) != 1):
+        raise DisplayTransitionError("The saved physical display identities are ambiguous.")
+
+    def resolve():
+        devices = session.adapters()
+        groups = session.virtual_groups(devices)
+        virtual = {name.casefold() for names in groups.values() for name in names}
+        active = session.displays()
+        names = {}
+        sources = set()
+        by_key = {}
+        hints = {}
+        for device in devices:
+            name = device.DeviceName
+            if name.casefold() in virtual:
+                continue
+            if name.casefold() in sources:
+                raise DisplayTransitionError(f"Duplicate physical display source: {name}.")
+            sources.add(name.casefold())
+            key = (getattr(device, "DeviceKey", None) or "").strip().casefold()
+            if key:
+                by_key.setdefault(key, []).append(name)
+            identity, inactive = monitor_id(name, detached=True)
+            if identity:
+                if identity in names:
+                    raise DisplayTransitionError(f"Duplicate physical monitor identity on {name}.")
+                names[identity] = name
+            elif name not in active and not (getattr(device, "StateFlags", 0) & 1):
+                hints[name] = inactive
+            else:
+                raise DisplayTransitionError(f"Windows has not identified the active monitor on {name}.")
+
+        # Reserve all confirmed IDs first. A reused source key must never
+        # override a different live ID, even for a former primary.
+        pending = []
+        for identity, saved in saved_by_id.items():
+            if identity in names:
+                name = names[identity]
+            else:
+                key = (saved.get("source_key") or "").strip().casefold()
+                candidates = by_key.get(key, [])
+                if len(candidates) != 1 or candidates[0] not in hints or hints[candidates[0]] - {identity}:
+                    raise DisplayTransitionError("Reconnect the original physical monitors to restore your desktop arrangement.")
+                name = candidates[0]
+            if name not in active:
+                if name in pending:
+                    raise DisplayTransitionError(f"Multiple saved monitors resolve to {name}.")
+                pending.append(name)
+        return active, names, pending
+
+    active, names, pending = resolve()
+    if pending:
+        # Extend beside a confirmed physical desktop, never moving it or
+        # choosing a new primary until the activated IDs can be verified.
+        anchors = [name for identity, name in names.items() if identity in saved_by_id and name in active]
+        if not any(active[name]["Flags"] & 1 for name in anchors):
+            raise DisplayTransitionError("Restore the active physical primary before extending the desktop.")
+        bounds = [win32api.EnumDisplaySettings(name, -1) for name in active]
+        edge = max(bounds, key=lambda mode: mode.Position_x + mode.PelsWidth)
+        right = edge.Position_x + edge.PelsWidth
+        probes = []
+        for name in pending:
+            mode = win32api.EnumDisplaySettings(name, 0)
+            if mode.PelsWidth <= 0 or mode.PelsHeight <= 0:
+                raise DisplayTransitionError(f"No usable activation mode for {name}.")
+            mode.Position_x, mode.Position_y = right, edge.Position_y
+            mode.Fields = win32con.DM_POSITION | win32con.DM_PELSWIDTH | win32con.DM_PELSHEIGHT
+            right += mode.PelsWidth
+            probes.append((name, mode))
+        for name, mode in probes:
+            session.stage(name, mode, False)
+        session.commit()
+        active, names, pending = resolve()
+        if pending:
+            raise DisplayTransitionError("Waiting for Windows to confirm the activated physical monitors.")
+
     expected = {}
-    for saved in sorted(record["displays"], key=lambda item: not item["primary"]):
-        name = names[saved["monitor"]]
+    for identity, saved in sorted(saved_by_id.items(), key=lambda pair: not pair[1]["primary"]):
+        name = names[identity]
         mode = win32api.EnumDisplaySettings(name, 0)
         for key in MODE_FIELDS:
             setattr(mode, key, saved["mode"][key])
         mode.Fields |= RESTORE_FIELDS
-        expected[name] = mode
-        session.stage(name, mode, saved["primary"])
+        expected[name] = (mode, saved["primary"])
+    for name, (mode, primary) in expected.items():
+        session.stage(name, mode, primary)
     session.commit()
     active = session.displays()
-    for saved in record["displays"]:
-        name = names[saved["monitor"]]
-        if (name not in active or bool(active[name]["Flags"] & 1) != saved["primary"]
-                or monitor_id(name) != saved["monitor"]):
+    for identity, saved in saved_by_id.items():
+        name = names[identity]
+        try:
+            confirmed = name in active and monitor_id(name) == identity
+        except pywintypes.error as error:
+            raise DisplayTransitionError(f"Windows has not confirmed the monitor on {name}.") from error
+        if not confirmed or bool(active[name]["Flags"] & 1) != saved["primary"]:
             raise DisplayTransitionError("Windows did not restore the original physical display arrangement.")
-        verify_mode(name, expected[name])
+        verify_mode(name, expected[name][0])
     clear_record(path)
 
 
@@ -267,6 +344,8 @@ def isolate_physical_displays(session):
         record["displays"].append({"monitor": monitor_id(name), "primary": name == primary,
                                    "source_key": source_keys[name],
                                    "mode": {key: getattr(mode, key) for key in MODE_FIELDS}})
+    if len({item["monitor"] for item in record["displays"]}) != len(physical):
+        raise DisplayTransitionError("Cannot isolate displays with duplicate physical monitor identities.")
     write_record(physical_path(), record)
     try:
         if output != primary:
